@@ -1,10 +1,15 @@
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use tempfile::tempdir;
 
 use chunker_core::error::ChunkerError;
-use chunker_core::fs_utils::{check_free_space, clean_orphan_chunks, clean_stale_tmp_files};
+use chunker_core::fs_utils::{
+    check_free_space, clean_orphan_chunks, clean_orphan_chunks_with_entries_unstable,
+    clean_stale_tmp_files, clean_stale_tmp_files_with_entries_unstable,
+};
 use chunker_core::guard::TmpFileGuard;
 use chunker_core::progress::{OperationKind, ProgressEvent};
 use chunker_core::security::{
@@ -509,6 +514,380 @@ fn test_stale_tmp_cleanup_only_removes_canonical_names() {
             "{name} content must be unchanged"
         );
     }
+}
+
+#[test]
+fn test_clean_stale_tmp_files_errors_on_regular_file_and_missing_dir() {
+    let dir = tempdir().unwrap();
+
+    // Case 1: Regular file passed as bundle directory (Windows: read_dir fails with NotADirectory, OS error 267).
+    let scratch_file = dir.path().join("scratch_file.bin");
+    std::fs::write(&scratch_file, b"scratch").unwrap();
+    let scratch_file_err =
+        std::fs::read_dir(&scratch_file).expect_err("scratch read_dir on file must fail");
+
+    let target_file = dir.path().join("target_file.bin");
+    let target_bytes = b"regular file passed as bundle_dir must stay untouched";
+    std::fs::write(&target_file, target_bytes).unwrap();
+
+    let res_file = clean_stale_tmp_files(&target_file);
+    match res_file {
+        Err(ref err @ ChunkerError::Io(ref io_err)) => {
+            assert_eq!(io_err.kind(), scratch_file_err.kind());
+            assert_eq!(io_err.raw_os_error(), scratch_file_err.raw_os_error());
+            assert_eq!(err.to_string(), format!("I/O error: {scratch_file_err}"));
+        }
+        other => panic!(
+            "expected ChunkerError::Io({:?}) for regular file, got {other:?}",
+            scratch_file_err.kind()
+        ),
+    }
+    assert!(target_file.is_file());
+    assert_eq!(read_file_bytes(&target_file), target_bytes);
+
+    // Case 2: Missing bundle directory (Windows: read_dir fails with NotFound, OS error 3).
+    let scratch_missing = dir.path().join("scratch_missing_dir");
+    let scratch_missing_err =
+        std::fs::read_dir(&scratch_missing).expect_err("scratch read_dir on missing must fail");
+    assert_eq!(scratch_missing_err.kind(), std::io::ErrorKind::NotFound);
+
+    let missing_bundle = dir.path().join("missing_bundle_dir");
+    let res_missing = clean_stale_tmp_files(&missing_bundle);
+    match res_missing {
+        Err(ref err @ ChunkerError::Io(ref io_err)) => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(io_err.raw_os_error(), scratch_missing_err.raw_os_error());
+            assert_eq!(err.to_string(), format!("I/O error: {scratch_missing_err}"));
+        }
+        other => panic!("expected ChunkerError::Io(NotFound) for missing dir, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_clean_orphan_chunks_errors_on_regular_file_and_missing_dir() {
+    let dir = tempdir().unwrap();
+
+    // Case 1: Regular file passed as bundle directory (Windows: read_dir fails with NotADirectory, OS error 267).
+    let scratch_file = dir.path().join("scratch_file.bin");
+    std::fs::write(&scratch_file, b"scratch").unwrap();
+    let scratch_file_err =
+        std::fs::read_dir(&scratch_file).expect_err("scratch read_dir on file must fail");
+
+    let target_file = dir.path().join("target_file.bin");
+    let target_bytes = b"regular file passed as bundle_dir must stay untouched";
+    std::fs::write(&target_file, target_bytes).unwrap();
+
+    let res_file = clean_orphan_chunks(&target_file, 0);
+    match res_file {
+        Err(ref err @ ChunkerError::Io(ref io_err)) => {
+            assert_eq!(io_err.kind(), scratch_file_err.kind());
+            assert_eq!(io_err.raw_os_error(), scratch_file_err.raw_os_error());
+            assert_eq!(err.to_string(), format!("I/O error: {scratch_file_err}"));
+        }
+        other => panic!(
+            "expected ChunkerError::Io({:?}) for regular file, got {other:?}",
+            scratch_file_err.kind()
+        ),
+    }
+    assert!(target_file.is_file());
+    assert_eq!(read_file_bytes(&target_file), target_bytes);
+
+    // Case 2: Missing bundle directory (Windows: read_dir fails with NotFound, OS error 3).
+    let scratch_missing = dir.path().join("scratch_missing_dir");
+    let scratch_missing_err =
+        std::fs::read_dir(&scratch_missing).expect_err("scratch read_dir on missing must fail");
+    assert_eq!(scratch_missing_err.kind(), std::io::ErrorKind::NotFound);
+
+    let missing_bundle = dir.path().join("missing_bundle_dir");
+    let res_missing = clean_orphan_chunks(&missing_bundle, 0);
+    match res_missing {
+        Err(ref err @ ChunkerError::Io(ref io_err)) => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(io_err.raw_os_error(), scratch_missing_err.raw_os_error());
+            assert_eq!(err.to_string(), format!("I/O error: {scratch_missing_err}"));
+        }
+        other => panic!("expected ChunkerError::Io(NotFound) for missing dir, got {other:?}"),
+    }
+}
+
+struct BoundedEntryIter {
+    items: std::vec::IntoIter<std::io::Result<PathBuf>>,
+    calls: Rc<Cell<usize>>,
+    limit: usize,
+}
+
+impl BoundedEntryIter {
+    fn new(items: Vec<std::io::Result<PathBuf>>, calls: Rc<Cell<usize>>, limit: usize) -> Self {
+        Self {
+            items: items.into_iter(),
+            calls,
+            limit,
+        }
+    }
+}
+
+impl Iterator for BoundedEntryIter {
+    type Item = std::io::Result<PathBuf>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let next_count = self.calls.get() + 1;
+        assert!(
+            next_count <= self.limit,
+            "BoundedEntryIter call limit exceeded: {next_count} > {}",
+            self.limit
+        );
+        self.calls.set(next_count);
+        self.items.next()
+    }
+}
+
+#[test]
+fn test_seam_cleanup_returns_iterator_error_and_stops() {
+    let dir = tempdir().unwrap();
+    let surviving_tmp = dir.path().join("part-0001.chk.tmp");
+    let surviving_bytes = b"must survive iterator error";
+    std::fs::write(&surviving_tmp, surviving_bytes).unwrap();
+
+    let iter_calls = Rc::new(Cell::new(0));
+    let inspect_calls = Cell::new(0);
+    let inspect_limit = 2;
+
+    let iter = BoundedEntryIter::new(
+        vec![
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected dir entry error",
+            )),
+            Ok(surviving_tmp.clone()),
+        ],
+        Rc::clone(&iter_calls),
+        3,
+    );
+
+    let res = clean_stale_tmp_files_with_entries_unstable(iter, |_| {
+        let n = inspect_calls.get() + 1;
+        assert!(
+            n <= inspect_limit,
+            "inspector call limit exceeded: {n} > {inspect_limit}"
+        );
+        inspect_calls.set(n);
+        Ok(true)
+    });
+
+    match res {
+        Err(ref err @ ChunkerError::Io(ref io_err)) => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(err.to_string(), "I/O error: injected dir entry error");
+        }
+        other => panic!("expected ChunkerError::Io(PermissionDenied), got {other:?}"),
+    }
+
+    assert_eq!(
+        iter_calls.get(),
+        1,
+        "iterator must stop immediately on first Err without pulling next entry"
+    );
+    assert_eq!(inspect_calls.get(), 0, "must not inspect on iterator Err");
+    assert!(surviving_tmp.is_file(), "part-0001.chk.tmp must survive");
+    assert_eq!(read_file_bytes(&surviving_tmp), surviving_bytes);
+}
+
+#[test]
+fn test_seam_cleanup_propagates_non_not_found_inspection_error() {
+    let dir = tempdir().unwrap();
+    let failed_tmp = dir.path().join("part-0000.chk.tmp");
+    let failed_bytes = b"must survive inspection error";
+    std::fs::write(&failed_tmp, failed_bytes).unwrap();
+
+    let later_tmp = dir.path().join("part-0001.chk.tmp");
+    let later_bytes = b"later entry must not be touched";
+    std::fs::write(&later_tmp, later_bytes).unwrap();
+
+    let iter_calls = Rc::new(Cell::new(0));
+    let inspect_calls = Cell::new(0);
+    let inspect_limit = 2;
+
+    let iter = BoundedEntryIter::new(
+        vec![Ok(failed_tmp.clone()), Ok(later_tmp.clone())],
+        Rc::clone(&iter_calls),
+        3,
+    );
+
+    let res = clean_stale_tmp_files_with_entries_unstable(iter, |_| {
+        let n = inspect_calls.get() + 1;
+        assert!(
+            n <= inspect_limit,
+            "inspector call limit exceeded: {n} > {inspect_limit}"
+        );
+        inspect_calls.set(n);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected metadata permission denied",
+        ))
+    });
+
+    match res {
+        Err(ref err @ ChunkerError::Io(ref io_err)) => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                err.to_string(),
+                "I/O error: injected metadata permission denied"
+            );
+        }
+        other => panic!("expected ChunkerError::Io(PermissionDenied), got {other:?}"),
+    }
+
+    assert_eq!(inspect_calls.get(), 1);
+    assert_eq!(
+        iter_calls.get(),
+        1,
+        "must stop immediately on non-NotFound inspection error"
+    );
+    assert!(failed_tmp.is_file(), "part-0000.chk.tmp must survive");
+    assert_eq!(read_file_bytes(&failed_tmp), failed_bytes);
+    assert!(later_tmp.is_file(), "part-0001.chk.tmp must survive");
+    assert_eq!(read_file_bytes(&later_tmp), later_bytes);
+}
+
+#[test]
+fn test_seam_cleanup_skips_not_found_inspection_and_continues() {
+    let dir = tempdir().unwrap();
+
+    let vanished_tmp = dir.path().join("part-0000.chk.tmp");
+    let vanished_bytes = b"skip removal when inspection reports NotFound";
+    std::fs::write(&vanished_tmp, vanished_bytes).unwrap();
+
+    let dir_tmp = dir.path().join("part-0002.chk.tmp");
+    std::fs::create_dir(&dir_tmp).unwrap();
+    let dir_marker = dir_tmp.join("marker.txt");
+    std::fs::write(&dir_marker, b"keep dir").unwrap();
+
+    let later_tmp = dir.path().join("part-0001.chk.tmp");
+    std::fs::write(&later_tmp, b"remove later entry").unwrap();
+
+    let iter_calls = Rc::new(Cell::new(0));
+    let inspect_calls = Cell::new(0);
+    let inspect_limit = 4;
+
+    let iter = BoundedEntryIter::new(
+        vec![
+            Ok(vanished_tmp.clone()),
+            Ok(dir_tmp.clone()),
+            Ok(later_tmp.clone()),
+        ],
+        Rc::clone(&iter_calls),
+        4,
+    );
+
+    let res = clean_stale_tmp_files_with_entries_unstable(iter, |path| {
+        let n = inspect_calls.get() + 1;
+        assert!(
+            n <= inspect_limit,
+            "inspector call limit exceeded: {n} > {inspect_limit}"
+        );
+        inspect_calls.set(n);
+        if path == vanished_tmp {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "injected vanished entry",
+            ))
+        } else if path == dir_tmp {
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    });
+
+    assert!(
+        res.is_ok(),
+        "NotFound inspection must skip and continue, got {res:?}"
+    );
+    assert_eq!(inspect_calls.get(), 3);
+    assert!(
+        vanished_tmp.is_file(),
+        "part-0000.chk.tmp skipped on NotFound must not be deleted"
+    );
+    assert_eq!(read_file_bytes(&vanished_tmp), vanished_bytes);
+    assert!(
+        dir_tmp.is_dir(),
+        "part-0002.chk.tmp directory must stay skipped"
+    );
+    assert!(dir_marker.is_file());
+    assert!(
+        !later_tmp.exists(),
+        "part-0001.chk.tmp after NotFound entry must still be removed"
+    );
+}
+
+#[test]
+fn test_seam_cleanup_skips_inspection_for_unrelated_and_below_threshold() {
+    let dir = tempdir().unwrap();
+
+    // Case 1: Unrelated names in stale-tmp cleanup must cause 0 inspection calls.
+    let unrelated = dir.path().join("notes.txt");
+    let unrelated_bytes = b"unrelated note";
+    std::fs::write(&unrelated, unrelated_bytes).unwrap();
+
+    let non_canonical_tmp = dir.path().join("part-9.chk.tmp");
+    let non_canonical_bytes = b"non canonical tmp";
+    std::fs::write(&non_canonical_tmp, non_canonical_bytes).unwrap();
+
+    let stale_iter_calls = Rc::new(Cell::new(0));
+    let stale_inspect_calls = Cell::new(0);
+    let stale_iter = BoundedEntryIter::new(
+        vec![Ok(unrelated.clone()), Ok(non_canonical_tmp.clone())],
+        Rc::clone(&stale_iter_calls),
+        3,
+    );
+
+    let res_stale = clean_stale_tmp_files_with_entries_unstable(stale_iter, |_| {
+        let n = stale_inspect_calls.get() + 1;
+        stale_inspect_calls.set(n);
+        assert!(n <= 3, "inspector call limit exceeded");
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unrelated entry must never be inspected",
+        ))
+    });
+    assert!(
+        res_stale.is_ok(),
+        "unexpected error for unrelated entries: {res_stale:?}"
+    );
+    assert_eq!(
+        stale_inspect_calls.get(),
+        0,
+        "notes.txt and part-9.chk.tmp must cause zero inspection calls"
+    );
+    assert_eq!(read_file_bytes(&unrelated), unrelated_bytes);
+    assert_eq!(read_file_bytes(&non_canonical_tmp), non_canonical_bytes);
+
+    // Case 2: Orphan cleanup with threshold 1 must skip part-0000.chk before inspection (0 calls).
+    let chunk0 = dir.path().join("part-0000.chk");
+    let chunk0_bytes = b"chunk zero below threshold";
+    std::fs::write(&chunk0, chunk0_bytes).unwrap();
+
+    let orphan_iter_calls = Rc::new(Cell::new(0));
+    let orphan_inspect_calls = Cell::new(0);
+    let orphan_iter =
+        BoundedEntryIter::new(vec![Ok(chunk0.clone())], Rc::clone(&orphan_iter_calls), 2);
+
+    let res_orphan = clean_orphan_chunks_with_entries_unstable(orphan_iter, 1, |_| {
+        let n = orphan_inspect_calls.get() + 1;
+        orphan_inspect_calls.set(n);
+        assert!(n <= 2, "inspector call limit exceeded");
+        Ok(true)
+    });
+    assert!(
+        res_orphan.is_ok(),
+        "unexpected error for below-threshold chunk: {res_orphan:?}"
+    );
+    assert_eq!(
+        orphan_inspect_calls.get(),
+        0,
+        "part-0000.chk with threshold 1 must cause zero inspection calls"
+    );
+    assert!(chunk0.is_file(), "part-0000.chk must be preserved");
+    assert_eq!(read_file_bytes(&chunk0), chunk0_bytes);
 }
 
 #[test]
