@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
@@ -421,6 +421,94 @@ fn test_clean_orphan_chunks() {
         chk2_tmp.exists(),
         "part-0002.chk.tmp should not be removed by clean_orphan_chunks"
     );
+}
+
+fn read_file_bytes(path: &Path) -> Vec<u8> {
+    let mut file = File::open(path).unwrap();
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).unwrap();
+    buf
+}
+
+#[test]
+fn test_orphan_cleanup_only_removes_canonical_chunk_names() {
+    let dir = tempdir().unwrap();
+    let bundle = dir.path();
+
+    let to_remove = ["part-0001.chk", "part-10000.chk"];
+    for name in to_remove {
+        std::fs::write(bundle.join(name), format!("remove:{name}")).unwrap();
+    }
+
+    let to_preserve = [
+        ("part-0000.chk", b"keep-0000".as_slice()),
+        ("part-9.chk", b"keep-9".as_slice()),
+        ("part-009.chk", b"keep-009".as_slice()),
+        ("part-00009.chk", b"keep-00009".as_slice()),
+        ("part-010000.chk", b"keep-010000".as_slice()),
+        ("part-+009.chk", b"keep-plus-009".as_slice()),
+    ];
+    for (name, content) in to_preserve {
+        std::fs::write(bundle.join(name), content).unwrap();
+    }
+
+    clean_orphan_chunks(bundle, 1).unwrap();
+
+    for name in to_remove {
+        let path = bundle.join(name);
+        assert!(!path.exists(), "{name} must be removed");
+    }
+    for (name, expected) in to_preserve {
+        let path = bundle.join(name);
+        assert!(path.exists(), "{name} must be preserved");
+        assert_eq!(
+            read_file_bytes(&path),
+            expected,
+            "{name} content must be unchanged"
+        );
+    }
+}
+
+#[test]
+fn test_stale_tmp_cleanup_only_removes_canonical_names() {
+    let dir = tempdir().unwrap();
+    let bundle = dir.path();
+
+    let to_remove = [
+        "part-0000.chk.tmp",
+        "part-10000.chk.tmp",
+        "manifest.json.tmp",
+    ];
+    for name in to_remove {
+        std::fs::write(bundle.join(name), format!("remove:{name}")).unwrap();
+    }
+
+    let to_preserve = [
+        ("part-9.chk.tmp", b"keep-9-tmp".as_slice()),
+        ("part-00009.chk.tmp", b"keep-00009-tmp".as_slice()),
+        ("part-+009.chk.tmp", b"keep-plus-009-tmp".as_slice()),
+        ("part-notes.chk.tmp", b"keep-notes-tmp".as_slice()),
+        ("part-.chk.tmp", b"keep-empty-tmp".as_slice()),
+    ];
+    for (name, content) in to_preserve {
+        std::fs::write(bundle.join(name), content).unwrap();
+    }
+
+    clean_stale_tmp_files(bundle).unwrap();
+
+    for name in to_remove {
+        let path = bundle.join(name);
+        assert!(!path.exists(), "{name} must be removed");
+    }
+    for (name, expected) in to_preserve {
+        let path = bundle.join(name);
+        assert!(path.exists(), "{name} must be preserved");
+        assert_eq!(
+            read_file_bytes(&path),
+            expected,
+            "{name} content must be unchanged"
+        );
+    }
 }
 
 #[test]
