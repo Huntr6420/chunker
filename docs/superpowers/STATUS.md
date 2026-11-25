@@ -6,9 +6,9 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 
 ## Last updated
 
-2026-11-26. Steps 1 and 2 of the pre-Task 10 audit fixes are complete
-at `81add65` and `eb5952c`. Next, check merge's no-force behavior when
-a dangling link occupies the destination.
+2026-11-26. Pre-Task 10 audit Steps 1, 2 and 3 are complete at
+`81add65`, `eb5952c` and `38c24d4`. The next proposed task is to protect
+the manifest and listed chunks when merge receives a forced output path.
 
 ## Current state
 
@@ -43,10 +43,16 @@ a dangling link occupies the destination.
 ## Decisions to remember
 
 - Session handoff ownership and update rules are recorded in `AGENTS.md`.
-- Claude plans each step and drafts its builder prompt. Codex reviews the prompt,
-  code, and evidence and is the sole documentation editor. The owner approves
-  the prompt before Antigravity implements it and approves each handoff.
+- On 2026-11-26 the owner approved Codex as primary planner through v1.0.
+  Codex maintains the roadmap, drafts each complete builder prompt, reviews
+  the code and evidence, and is the sole documentation editor. Claude provides
+  an optional second review. The owner approves behavior, each builder prompt,
+  each handoff, and releases. Antigravity implements the approved prompt.
   The owner handles commits and fast-forward merges. Antigravity never commits.
+- For every new step or task, use the five-choice planning rule in
+  [AGENTS.md](../../AGENTS.md#drafting-prompts) before drafting the builder prompt.
+- Each builder report review includes a short, copyable handoff for Claude
+  under the [reporting rules](../../AGENTS.md#reporting).
 - Follow "Test and mutation conventions" in `AGENTS.md` for prompt drafting,
   deterministic tests, mutation restoration, and the six report items.
 - Errors found before cancellation is observed take precedence. Once manifest save returns `Ok`, never return `Cancelled` (see plan Task 4b, inherited by Task 5).
@@ -76,6 +82,18 @@ a dangling link occupies the destination.
   were exercised with injected errors.
 - Add the CLI chunk counter required by the plan. Display core index zero as
   chunk one and keep the empty-file display free of a chunk number.
+- Step 3 uses no-follow metadata at both overwrite checks. Without force,
+  merge refuses an occupied destination even when it is a dangling file
+  symlink. In the Windows reproduction, forced merge replaced the link itself
+  and preserved the state of the target. Step 3 leaves forced merge unchanged.
+  Antigravity's final Windows gate passed formatting, Clippy and 211 tests.
+  Codex verified the log, source hashes, both mutation failures and the three
+  symlink test completion markers. A simulated Windows access-denied probe
+  failed visibly. Directory links, Linux/macOS, non-NotFound destination
+  inspection errors, natural capability skips and the check-to-rename race
+  remain unverified. The SHA-256-verified evidence copies are
+  `D:\backup\step3-repro.log`, `D:\backup\step3.log` and
+  `D:\backup\step3-followup.log`.
 - Block forced merge output onto the bundle's manifest or a listed chunk.
   Codex also reproduced a default-output bug on Windows. With the original
   moved aside, `merge .` from the bundle restored inside it, and `merge ..`
@@ -83,6 +101,17 @@ a dangling link occupies the destination.
   restore beside the bundle.
 - For v1, document memory use for huge manifests and the absence of an explicit
   manifest-size cap. The approved scope for this item is documentation only.
+
+## Post-core product direction (2026-11-26)
+
+- The owner wants an online storage pipeline after the local core is reliable.
+  Users choose where to store a bundle. Examples discussed include multiple
+  Google Drive accounts and services such as Bunkr or Pixeldrain. Provider
+  support, implementation order, and the release milestone are still open.
+- The pipeline should upload chunks, maintain a record of where they are
+  stored, retrieve them later, and use the core to verify and merge the file.
+  The future design must address interrupted transfers, missing or corrupt
+  remote chunks, and what the user can recover if a storage location is lost.
 
 ## Task 7 approved decisions
 
