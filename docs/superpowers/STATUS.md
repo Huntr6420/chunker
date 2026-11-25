@@ -7,7 +7,8 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 ## Last updated
 
 2026-11-25. Task 9 documentation is complete at `1ee6405`.
-Address the audit findings one step at a time before Task 10. Step 1 is split cleanup.
+Step 1 of the pre-Task 10 audit fixes is committed at `81add65` on
+`fix-cleanup-names`. Directory enumeration and error handling are the next review item.
 
 ## Current state
 
@@ -53,12 +54,15 @@ Address the audit findings one step at a time before Task 10. Step 1 is split cl
 
 ## Pre-Task 10 audit decisions (2026-11-25)
 
-- Step 1 narrows the illustrative cleanup rules in spec §4.5. Orphan cleanup
+- Step 1 aligned split cleanup and spec §4.5 on exact filenames. Orphan cleanup
   may delete only the exact name produced by `format!("part-{index:04}.chk")`
   for an index at or above the existing threshold. Stale-temp cleanup may
   delete those exact chunk names with `.tmp` appended at any index, plus
   `manifest.json.tmp`. Four digits is a minimum width. Preserve lookalikes.
-  Codex observed the current split deleting a scratch file named `part-9.chk`.
+  Before the fix, Codex observed split deleting a scratch file named `part-9.chk`.
+  The two new regression tests failed before the fix. All four mutations failed
+  at the intended assertions and the restored source hashes matched. Codex
+  independently passed formatting, Clippy, the scan and all 201 Windows tests.
 - Add the CLI chunk counter required by the plan. Display core index zero as
   chunk one and keep the empty-file display free of a chunk number.
 - Block forced merge output onto the bundle's manifest or a listed chunk.
@@ -245,7 +249,6 @@ Address the audit findings one step at a time before Task 10. Step 1 is split cl
 
 ## Open items
 
-- `clean_orphan_chunks` accepts names like `part-1.chk`. Consider enforcing canonical names while preserving indexes above 9999.
 - Consider using `rfind` in `extract_filename`.
 - The chunk name format `part-{:04}.chk` appears in several places. Consider
   using a shared helper later.
