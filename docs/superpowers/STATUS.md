@@ -6,8 +6,8 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 
 ## Last updated
 
-2026-11-23. Task 9 documentation is complete at `1ee6405`.
-Task 10 efficiency and stress validation is next.
+2026-11-25. Task 9 documentation is complete at `1ee6405`.
+Address the audit findings one step at a time before Task 10. Step 1 is split cleanup.
 
 ## Current state
 
@@ -42,11 +42,32 @@ Task 10 efficiency and stress validation is next.
 ## Decisions to remember
 
 - Session handoff ownership and update rules are recorded in `AGENTS.md`.
-- Antigravity builds one task per chat on branch `task-N` and never commits. Codex plans, reviews, and edits only docs. The owner runs the gate and commits code and docs separately, then merges with `--ff-only`.
+- Claude plans each step and drafts its builder prompt. Codex reviews the prompt,
+  code, and evidence and is the sole documentation editor. The owner approves
+  the prompt before Antigravity implements it and approves each handoff.
+  The owner handles commits and fast-forward merges. Antigravity never commits.
 - Follow "Test and mutation conventions" in `AGENTS.md` for prompt drafting,
   deterministic tests, mutation restoration, and the six report items.
 - Errors found before cancellation is observed take precedence. Once manifest save returns `Ok`, never return `Cancelled` (see plan Task 4b, inherited by Task 5).
 - Use PowerShell. Running PowerShell syntax in `cmd` can create junk files in the repository root.
+
+## Pre-Task 10 audit decisions (2026-11-25)
+
+- Step 1 narrows the illustrative cleanup rules in spec §4.5. Orphan cleanup
+  may delete only the exact name produced by `format!("part-{index:04}.chk")`
+  for an index at or above the existing threshold. Stale-temp cleanup may
+  delete those exact chunk names with `.tmp` appended at any index, plus
+  `manifest.json.tmp`. Four digits is a minimum width. Preserve lookalikes.
+  Codex observed the current split deleting a scratch file named `part-9.chk`.
+- Add the CLI chunk counter required by the plan. Display core index zero as
+  chunk one and keep the empty-file display free of a chunk number.
+- Block forced merge output onto the bundle's manifest or a listed chunk.
+  Codex also reproduced a default-output bug on Windows. With the original
+  moved aside, `merge .` from the bundle restored inside it, and `merge ..`
+  from its child restored inside the child. Both returned 0. Both should
+  restore beside the bundle.
+- For v1, document memory use for huge manifests and the absence of an explicit
+  manifest-size cap. The approved scope for this item is documentation only.
 
 ## Task 7 approved decisions
 
