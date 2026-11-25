@@ -6,9 +6,9 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 
 ## Last updated
 
-2026-11-25. Task 9 documentation is complete at `1ee6405`.
-Step 1 of the pre-Task 10 audit fixes is committed at `81add65` on
-`fix-cleanup-names`. Directory enumeration and error handling are the next review item.
+2026-11-26. Steps 1 and 2 of the pre-Task 10 audit fixes are complete
+at `81add65` and `eb5952c`. Next, check merge's no-force behavior when
+a dangling link occupies the destination.
 
 ## Current state
 
@@ -63,6 +63,17 @@ Step 1 of the pre-Task 10 audit fixes is committed at `81add65` on
   The two new regression tests failed before the fix. All four mutations failed
   at the intended assertions and the restored source hashes matched. Codex
   independently passed formatting, Clippy, the scan and all 201 Windows tests.
+- Step 2 makes split cleanup propagate directory-open and entry-iteration
+  errors. Both helpers select eligible filenames before inspecting metadata.
+  A missing bundle directory returns an error. If a selected entry disappears
+  during inspection or removal, cleanup continues. First-time split still
+  creates its bundle directory before cleanup.
+- Codex independently replayed all eight Step 2 mutations. Each exact test
+  failed at its intended assertion and the production hash matched after each
+  restore. The restored Windows gate passed formatting, Clippy, and all 208
+  workspace tests. The evidence logs are `step2.log` and `step2-replay.log`;
+  the replay includes the Cargo build output. Iteration and metadata failures
+  were exercised with injected errors.
 - Add the CLI chunk counter required by the plan. Display core index zero as
   chunk one and keep the empty-file display free of a chunk number.
 - Block forced merge output onto the bundle's manifest or a listed chunk.
