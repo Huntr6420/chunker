@@ -1532,3 +1532,221 @@ fn test_wrapper_tmp_is_directory() {
     assert!(!dest.exists());
     assert_eq!(events, 0);
 }
+
+fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+}
+
+fn is_symlink_capability_limit(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(1314) {
+        return true;
+    }
+    err.kind() == ErrorKind::Unsupported
+}
+
+fn write_stderr_marker(msg: &str) {
+    let mut stderr = std::io::stderr().lock();
+    writeln!(stderr, "{msg}").unwrap();
+}
+
+fn probe_symlink_capability(dir: &Path, test_name: &str) -> bool {
+    let probe_target = dir.join("symlink-probe-target.bin");
+    let probe_link = dir.join("symlink-probe-link.bin");
+    match create_file_symlink(&probe_target, &probe_link) {
+        Ok(()) => {
+            std::fs::remove_file(&probe_link).expect("probe symlink cleanup must succeed");
+            true
+        }
+        Err(err) if is_symlink_capability_limit(&err) => {
+            write_stderr_marker(&format!("{test_name}: skipped ({err})"));
+            false
+        }
+        Err(err) => panic!("{test_name}: unexpected symlink probe failure: {err}"),
+    }
+}
+
+fn assert_destination_already_exists(res: Result<PathBuf, ChunkerError>, dest: &Path) {
+    match res {
+        Err(ref err @ ChunkerError::DestinationAlreadyExists(ref path)) => {
+            assert_eq!(path, dest);
+            let expected_msg = format!(
+                "Destination already exists: {}. Use --force to overwrite.",
+                dest.display()
+            );
+            assert_eq!(err.to_string(), expected_msg);
+        }
+        other => panic!("expected DestinationAlreadyExists, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_wrapper_early_dangling_symlink_without_force() {
+    const TEST_NAME: &str = "test_wrapper_early_dangling_symlink_without_force";
+    let temp = common::make_temp_dir();
+    if !probe_symlink_capability(temp.path(), TEST_NAME) {
+        return;
+    }
+
+    let bundle = create_bundle_on_disk(
+        temp.path(),
+        "s1.bin",
+        b"merged dangling symlink data",
+        1024 * 1024,
+    );
+    let missing_target = temp.path().join("missing-target-s1.bin");
+    assert_eq!(
+        std::fs::symlink_metadata(&missing_target)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+
+    let dest = temp.path().join("dest-s1.bin");
+    create_file_symlink(&missing_target, &dest)
+        .expect("dangling symlink fixture creation must succeed");
+
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&dest), false, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+
+    assert_destination_already_exists(res, &dest);
+    assert_eq!(events, 0);
+
+    let dest_meta = std::fs::symlink_metadata(&dest).unwrap();
+    assert!(dest_meta.file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&dest).unwrap(), missing_target);
+    assert_eq!(
+        std::fs::symlink_metadata(&missing_target)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_late_dangling_symlink_without_force() {
+    const TEST_NAME: &str = "test_wrapper_late_dangling_symlink_without_force";
+    let temp = common::make_temp_dir();
+    if !probe_symlink_capability(temp.path(), TEST_NAME) {
+        return;
+    }
+
+    let bundle = create_bundle_on_disk(
+        temp.path(),
+        "s2.bin",
+        b"merged late dangling symlink data",
+        1024 * 1024,
+    );
+    let missing_target = temp.path().join("missing-target-s2.bin");
+    assert_eq!(
+        std::fs::symlink_metadata(&missing_target)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+
+    let dest = temp.path().join("dest-s2.bin");
+    assert_eq!(
+        std::fs::symlink_metadata(&dest).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+
+    let mut events = 0usize;
+    let mut created_link = false;
+    let res = merge_bundle(&bundle, Some(&dest), false, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+        if events == 1 {
+            create_file_symlink(&missing_target, &dest)
+                .expect("late dangling symlink creation must succeed");
+            created_link = true;
+        }
+    });
+
+    assert!(
+        created_link,
+        "first progress callback did not create the dangling symlink"
+    );
+    assert!(events >= 1);
+    assert_destination_already_exists(res, &dest);
+
+    let dest_meta = std::fs::symlink_metadata(&dest).unwrap();
+    assert!(dest_meta.file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&dest).unwrap(), missing_target);
+    assert_eq!(
+        std::fs::symlink_metadata(&missing_target)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_early_live_symlink_without_force() {
+    const TEST_NAME: &str = "test_wrapper_early_live_symlink_without_force";
+    let temp = common::make_temp_dir();
+    if !probe_symlink_capability(temp.path(), TEST_NAME) {
+        return;
+    }
+
+    let bundle = create_bundle_on_disk(
+        temp.path(),
+        "s3.bin",
+        b"merged live symlink data",
+        1024 * 1024,
+    );
+    let live_target = temp.path().join("live-target-s3.bin");
+    let target_bytes = b"preserved live target bytes";
+    std::fs::write(&live_target, target_bytes).unwrap();
+
+    let dest = temp.path().join("dest-s3.bin");
+    create_file_symlink(&live_target, &dest).expect("live symlink fixture creation must succeed");
+
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&dest), false, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+
+    assert_destination_already_exists(res, &dest);
+    assert_eq!(events, 0);
+
+    let dest_meta = std::fs::symlink_metadata(&dest).unwrap();
+    assert!(dest_meta.file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&dest).unwrap(), live_target);
+    assert_eq!(read_fixture(&live_target), target_bytes);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}

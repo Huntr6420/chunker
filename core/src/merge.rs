@@ -12,6 +12,18 @@ use crate::progress::{OperationKind, ProgressEvent};
 use crate::security::{make_tmp_path, safe_parent};
 use crate::stream::{is_cancelled, read_retrying_unstable};
 
+/// Checks with `symlink_metadata` that `destination` does not exist (including
+/// as a dangling symlink), propagating non-`NotFound` I/O errors unchanged.
+fn ensure_destination_absent(destination: &Path) -> Result<(), ChunkerError> {
+    match std::fs::symlink_metadata(destination) {
+        Ok(_) => Err(ChunkerError::DestinationAlreadyExists(
+            destination.to_path_buf(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ChunkerError::Io(e)),
+    }
+}
+
 /// Merges chunk files from a bundle directory back into the original file.
 ///
 /// If `output` is `None`, the original filename is placed beside the bundle directory.
@@ -91,8 +103,8 @@ where
     }
 
     // Early destination existence check
-    if destination.exists() && !force {
-        return Err(ChunkerError::DestinationAlreadyExists(destination));
+    if !force {
+        ensure_destination_absent(&destination)?;
     }
 
     // 4. Free space check on parent directory
@@ -144,8 +156,8 @@ where
     }
 
     // 5. Without force, re-check whether destination exists before rename
-    if !force && destination.exists() {
-        return Err(ChunkerError::DestinationAlreadyExists(destination));
+    if !force {
+        ensure_destination_absent(&destination)?;
     }
 
     // Cancellation check immediately before rename
