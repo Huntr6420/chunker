@@ -1750,3 +1750,142 @@ fn test_wrapper_early_live_symlink_without_force() {
 
     write_stderr_marker(&format!("{TEST_NAME}: completed"));
 }
+
+fn assert_bundle_member_refusal(res: Result<PathBuf, ChunkerError>, member_path: &Path) {
+    match res {
+        Err(ref err @ ChunkerError::InvalidArgument(_)) => {
+            let expected_msg = format!(
+                "Invalid argument: Merge output would overwrite a bundle member: {}",
+                member_path.display()
+            );
+            assert_eq!(err.to_string(), expected_msg);
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_wrapper_forced_merge_refuses_bundle_manifest() {
+    let temp = common::make_temp_dir();
+    let data = b"forced merge onto manifest payload";
+    let bundle = create_bundle_on_disk(temp.path(), "manifest.json", data, 1024 * 1024);
+
+    let manifest_path = bundle.join("manifest.json");
+    let chunk0_path = bundle.join("part-0000.chk");
+    let manifest_bytes = read_fixture(&manifest_path);
+    let chunk0_bytes = read_fixture(&chunk0_path);
+
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&bundle), true, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+
+    assert_bundle_member_refusal(res, &manifest_path);
+    assert_eq!(events, 0);
+    assert_eq!(read_fixture(&manifest_path), manifest_bytes);
+    assert_eq!(read_fixture(&chunk0_path), chunk0_bytes);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&manifest_path))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn test_wrapper_forced_merge_refuses_listed_chunk() {
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(404, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "multi.bin", &data, 1024 * 1024);
+
+    let manifest_path = bundle.join("manifest.json");
+    let chunk0_path = bundle.join("part-0000.chk");
+    let chunk1_path = bundle.join("part-0001.chk");
+    let manifest_bytes = read_fixture(&manifest_path);
+    let chunk0_bytes = read_fixture(&chunk0_path);
+    let chunk1_bytes = read_fixture(&chunk1_path);
+    assert_ne!(data.as_slice(), chunk1_bytes.as_slice());
+
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&chunk1_path), true, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+
+    assert_bundle_member_refusal(res, &chunk1_path);
+    assert_eq!(events, 0);
+    assert_eq!(read_fixture(&manifest_path), manifest_bytes);
+    assert_eq!(read_fixture(&chunk0_path), chunk0_bytes);
+    assert_eq!(read_fixture(&chunk1_path), chunk1_bytes);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&chunk1_path))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn test_wrapper_forced_merge_refuses_chunk_zero() {
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(505, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "multi_zero.bin", &data, 1024 * 1024);
+
+    let manifest_path = bundle.join("manifest.json");
+    let chunk0_path = bundle.join("part-0000.chk");
+    let chunk1_path = bundle.join("part-0001.chk");
+    let manifest_bytes = read_fixture(&manifest_path);
+    let chunk0_bytes = read_fixture(&chunk0_path);
+    let chunk1_bytes = read_fixture(&chunk1_path);
+    assert_ne!(data.as_slice(), chunk0_bytes.as_slice());
+
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&chunk0_path), true, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+
+    assert_bundle_member_refusal(res, &chunk0_path);
+    assert_eq!(events, 0);
+    assert_eq!(read_fixture(&manifest_path), manifest_bytes);
+    assert_eq!(read_fixture(&chunk0_path), chunk0_bytes);
+    assert_eq!(read_fixture(&chunk1_path), chunk1_bytes);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&chunk0_path))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn test_wrapper_no_force_refuses_bundle_members() {
+    let temp = common::make_temp_dir();
+    let data = b"no-force bundle member check payload";
+    let bundle = create_bundle_on_disk(temp.path(), "noforce.bin", data, 1024 * 1024);
+
+    let manifest_path = bundle.join("manifest.json");
+    let chunk0_path = bundle.join("part-0000.chk");
+    let manifest_bytes = read_fixture(&manifest_path);
+    let chunk0_bytes = read_fixture(&chunk0_path);
+
+    for dest in [&manifest_path, &chunk0_path] {
+        let mut events = 0usize;
+        let res = merge_bundle(&bundle, Some(dest), false, None, |_| {
+            events += 1;
+            assert!(events <= 16, "progress callback call limit exceeded");
+        });
+
+        assert_destination_already_exists(res, dest);
+        assert_eq!(events, 0);
+        assert_eq!(read_fixture(&manifest_path), manifest_bytes);
+        assert_eq!(read_fixture(&chunk0_path), chunk0_bytes);
+        assert_eq!(
+            std::fs::symlink_metadata(make_tmp_path(dest))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+    }
+}

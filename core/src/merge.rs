@@ -12,6 +12,29 @@ use crate::progress::{OperationKind, ProgressEvent};
 use crate::security::{make_tmp_path, safe_parent};
 use crate::stream::{is_cancelled, read_retrying_unstable};
 
+/// Ensures `--force` cannot overwrite the current bundle's `manifest.json`
+/// or a canonical chunk path listed in `manifest`.
+fn ensure_not_bundle_member(
+    bundle: &Path,
+    manifest: &Manifest,
+    destination: &Path,
+) -> Result<(), ChunkerError> {
+    let matches_manifest = destination == bundle.join("manifest.json");
+    let matches_listed_chunk = manifest
+        .chunks
+        .iter()
+        .any(|chunk| destination == bundle.join(format!("part-{:04}.chk", chunk.index)));
+
+    if matches_manifest || matches_listed_chunk {
+        return Err(ChunkerError::InvalidArgument(format!(
+            "Merge output would overwrite a bundle member: {}",
+            destination.display()
+        )));
+    }
+
+    Ok(())
+}
+
 /// Checks with `symlink_metadata` that `destination` does not exist (including
 /// as a dangling symlink), propagating non-`NotFound` I/O errors unchanged.
 fn ensure_destination_absent(destination: &Path) -> Result<(), ChunkerError> {
@@ -100,6 +123,11 @@ where
             )));
         }
         Err(e) => return Err(ChunkerError::Io(e)),
+    }
+
+    // Refuse overwriting the current bundle's manifest or listed chunks under --force
+    if force {
+        ensure_not_bundle_member(bundle, &manifest, &destination)?;
     }
 
     // Early destination existence check
