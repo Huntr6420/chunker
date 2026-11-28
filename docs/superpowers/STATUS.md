@@ -6,9 +6,9 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 
 ## Last updated
 
-2026-11-26. Pre-Task 10 audit Steps 1, 2 and 3 are complete at
-`81add65`, `eb5952c` and `38c24d4`. The next proposed task is to protect
-the manifest and listed chunks when merge receives a forced output path.
+2026-11-28. Pre-Task 10 audit Steps 1, 2, 3 and 4A are complete at
+`81add65`, `eb5952c`, `38c24d4` and `b3e6409`. Step 4B remains open for
+alternate paths to bundle members.
 
 ## Current state
 
@@ -94,8 +94,17 @@ the manifest and listed chunks when merge receives a forced output path.
   remain unverified. The SHA-256-verified evidence copies are
   `D:\backup\step3-repro.log`, `D:\backup\step3.log` and
   `D:\backup\step3-followup.log`.
-- Block forced merge output onto the bundle's manifest or a listed chunk.
-  Codex also reproduced a default-output bug on Windows. With the original
+- Step 4A blocks direct path matches only. With `--force`, merge refuses a
+  resolved output matching the current bundle's manifest or a listed chunk.
+  Without `--force`, an existing member deliberately keeps the old
+  `DestinationAlreadyExists` message. Its “Use --force to overwrite.” advice
+  is awkward for a member because forced merge also refuses it.
+  The recorded Windows gate passed formatting, Clippy and all 215 tests.
+  Linux and macOS remain untested. Evidence logs: `step4a.log` and
+  `step4a-followup.log`.
+- Step 4B remains open for hard links, symlinks, `..` components, letter-case
+  variants and short names.
+- The default-output bug is separate from Step 4B. On Windows, with the original
   moved aside, `merge .` from the bundle restored inside it, and `merge ..`
   from its child restored inside the child. Both returned 0. Both should
   restore beside the bundle.
