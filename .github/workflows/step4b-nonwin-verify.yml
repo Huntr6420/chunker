@@ -1,0 +1,127 @@
+name: Step 4B Non-Windows Verification (Temporary)
+
+on:
+  push:
+    branches:
+      - step-4b-ci-verify
+
+env:
+  CARGO_TERM_COLOR: always
+  PRE_MERGE_SHA256: F0C291B1F1C42EB49988AF1CB1B830C5242DABBCD67E29544F61EC7C03EAAA19
+  FIXED_MERGE_SHA256: 3D84A6C91991C6DA4196C323F7F5378397ED16DAFF1E69B851D4851F50A814C4
+  TEST_FILE_SHA256: 5E2FEF79B1CD11B688262483F6A131B55D38F66160946AF70FED7B75B3D9881A
+
+jobs:
+  linux:
+    name: Linux Gate & Case-Sensitive Controls
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout temporary CI branch
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.85.0
+          components: rustfmt, clippy
+
+      - name: Run Linux gate and case-sensitive controls
+        shell: bash -euo pipefail {0}
+        run: bash -euo pipefail ci/step4b/run_linux.sh "$FIXED_MERGE_SHA256" "$TEST_FILE_SHA256" ci-logs/linux
+
+      - name: Verify Linux results and publish table
+        if: always()
+        shell: bash -euo pipefail {0}
+        run: |
+          python3 ci/step4b/check_results.py linux \
+            --linux-dir ci-logs/linux \
+            --summary-out "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Linux logs (always, including on failure)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4b-linux-logs
+          path: ci-logs/linux/
+
+  macos:
+    name: macOS Case-Insensitive Before-and-After
+    runs-on: macos-latest
+    steps:
+      - name: Checkout temporary CI branch
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.85.0
+          components: rustfmt, clippy
+
+      - name: Record macOS environment and disk info
+        shell: bash -euo pipefail {0}
+        run: |
+          mkdir -p ci-logs/macos
+          set +e
+          (
+            set -euo pipefail
+            echo "BASH_VERSION=$BASH_VERSION"
+            sw_vers
+            uname -a
+            rustc --version
+            cargo --version
+            df -P .
+            if [[ -n "${TMPDIR:-}" ]]; then
+              df -P "$TMPDIR"
+            else
+              df -P /tmp
+            fi
+          ) 2>&1 | tee ci-logs/macos/host-env.log
+          status=("${PIPESTATUS[@]}")
+          set -e
+          if [[ "${status[1]}" -ne 0 ]]; then
+            exit "${status[1]}"
+          fi
+          if [[ "${status[0]}" -ne 0 ]]; then
+            exit "${status[0]}"
+          fi
+
+      - name: Run BEFORE snapshot (pre-fix blob F0C291B1...)
+        shell: bash -euo pipefail {0}
+        run: |
+          bash -euo pipefail ci/step4b/run_macos_snapshot.sh \
+            before \
+            ci/step4b/merge.rs.pre_nonwin \
+            "$PRE_MERGE_SHA256" \
+            "$TEST_FILE_SHA256" \
+            ci-logs/macos/before \
+            0
+
+      - name: Run AFTER snapshot (fixed 3D84A6C9...) and full Cargo gate
+        if: always()
+        shell: bash -euo pipefail {0}
+        run: |
+          bash -euo pipefail ci/step4b/run_macos_snapshot.sh \
+            after \
+            ci/step4b/merge.rs.fixed \
+            "$FIXED_MERGE_SHA256" \
+            "$TEST_FILE_SHA256" \
+            ci-logs/macos/after \
+            1
+
+      - name: Verify macOS before-and-after results and publish table
+        if: always()
+        shell: bash -euo pipefail {0}
+        run: |
+          python3 ci/step4b/check_results.py macos \
+            --before-dir ci-logs/macos/before \
+            --after-dir ci-logs/macos/after \
+            --expected-before-sha256 "$PRE_MERGE_SHA256" \
+            --expected-after-sha256 "$FIXED_MERGE_SHA256" \
+            --summary-out "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS logs (always, including on failure)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4b-macos-logs
+          path: ci-logs/macos/
