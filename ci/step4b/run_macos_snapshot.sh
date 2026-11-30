@@ -13,6 +13,15 @@ EXPECTED_TEST_SHA="$4"
 OUT_DIR="$5"
 RUN_FULL_GATE="$6"
 
+if [[ "$PHASE" != "before" && "$PHASE" != "after" ]]; then
+  echo "ERROR: phase must be 'before' or 'after', got '$PHASE'" >&2
+  exit 2
+fi
+if [[ "$RUN_FULL_GATE" != "0" && "$RUN_FULL_GATE" != "1" ]]; then
+  echo "ERROR: run_full_gate must be 0 or 1, got '$RUN_FULL_GATE'" >&2
+  exit 2
+fi
+
 TESTS=(
   test_wrapper_forced_merge_ci_macos_regular_chunk_exact_stored_name
   test_wrapper_forced_merge_ci_macos_regular_chunk_alt_spelling
@@ -24,7 +33,24 @@ TESTS=(
   test_wrapper_forced_merge_ci_macos_symlink_manifest_alt_spelling
 )
 
-mkdir -p "$OUT_DIR"
+DIRSYM_TESTS=(
+  test_wrapper_forced_merge_refuses_dir_symlink_parent
+  test_wrapper_forced_merge_allows_dir_symlink_to_different_folder
+)
+
+if [[ -e "$OUT_DIR" ]]; then
+  if [[ ! -d "$OUT_DIR" ]]; then
+    echo "ERROR: result path '$OUT_DIR' exists and is not a directory" >&2
+    exit 1
+  fi
+  if [[ -n "$(ls -A "$OUT_DIR")" ]]; then
+    echo "ERROR: result directory '$OUT_DIR' already exists and is not empty; refusing stale evidence" >&2
+    exit 1
+  fi
+else
+  mkdir -p "$OUT_DIR"
+fi
+
 META_FILE="$OUT_DIR/meta.env"
 CASES_FILE="$OUT_DIR/cases.tsv"
 : > "$META_FILE"
@@ -106,10 +132,6 @@ set +e
 ) 2>&1 | tee "$OUT_DIR/setup.log"
 status=("${PIPESTATUS[@]}")
 set -e
-if [[ "${status[1]}" -ne 0 ]]; then
-  echo "ERROR: tee failed writing $OUT_DIR/setup.log (exit ${status[1]})" >&2
-  exit "${status[1]}"
-fi
 
 if [[ -f core/src/merge.rs ]]; then
   ACTIVE_SHA="$(sha256_of core/src/merge.rs)"
@@ -125,34 +147,91 @@ fi
 echo "BASH_VERSION=$BASH_VERSION" >> "$META_FILE"
 echo "MERGE_SHA256=$ACTIVE_SHA" >> "$META_FILE"
 echo "TEST_SHA256=$ACTIVE_TEST_SHA" >> "$META_FILE"
+echo "SETUP_CAPTURE_EXIT=${status[1]}" >> "$META_FILE"
+
+if [[ "${status[1]}" -ne 0 ]]; then
+  echo "SETUP_STATUS=failed" >> "$META_FILE"
+  echo "COMPILE_STATUS=not_run" >> "$META_FILE"
+  echo "FULL_GATE_STATUS=not_run" >> "$META_FILE"
+  echo "NOT_RUN_REASON=macOS $PHASE setup log capture failed (tee exit ${status[1]})" >> "$META_FILE"
+  echo "ERROR: tee failed writing $OUT_DIR/setup.log (exit ${status[1]})" >&2
+  exit "${status[1]}"
+fi
 
 if [[ "${status[0]}" -ne 0 ]]; then
   echo "SETUP_STATUS=failed" >> "$META_FILE"
   echo "COMPILE_STATUS=not_run" >> "$META_FILE"
   echo "FULL_GATE_STATUS=not_run" >> "$META_FILE"
+  echo "NOT_RUN_REASON=macOS $PHASE setup failed (exit ${status[0]})" >> "$META_FILE"
   echo "ERROR: setup failed for $PHASE (exit ${status[0]}); stopping tests for this snapshot." >&2
   exit "${status[0]}"
 fi
 echo "SETUP_STATUS=ok" >> "$META_FILE"
 
-# 2. Compilation stage
-set +e
-cargo test -p chunker-core --test merge_test --no-run 2>&1 | tee "$OUT_DIR/compile.log"
-status=("${PIPESTATUS[@]}")
-set -e
-if [[ "${status[1]}" -ne 0 ]]; then
-  echo "ERROR: tee failed writing $OUT_DIR/compile.log (exit ${status[1]})" >&2
-  exit "${status[1]}"
+LAST_CMD_EXIT=0
+LAST_CAPTURE_EXIT=0
+
+run_gate_step() {
+  local key="$1"
+  local logfile="$2"
+  shift 2
+  set +e
+  "$@" 2>&1 | tee "$logfile"
+  status=("${PIPESTATUS[@]}")
+  set -e
+  LAST_CMD_EXIT="${status[0]}"
+  LAST_CAPTURE_EXIT="${status[1]}"
+  echo "${key}_EXIT=${LAST_CMD_EXIT}" >> "$META_FILE"
+  echo "${key}_CAPTURE_EXIT=${LAST_CAPTURE_EXIT}" >> "$META_FILE"
+  if [[ "$LAST_CAPTURE_EXIT" -ne 0 ]]; then
+    echo "WARNING: tee failed writing $logfile (cmd_exit=$LAST_CMD_EXIT, tee_exit=$LAST_CAPTURE_EXIT)" >&2
+    return 1
+  fi
+  if [[ "$LAST_CMD_EXIT" -ne 0 ]]; then
+    return 1
+  fi
+  return 0
+}
+
+overall_ok=1
+gate_ok=1
+
+# 2. Optional format check and prerequisite build stage
+if [[ "$RUN_FULL_GATE" == "1" ]]; then
+  if ! run_gate_step "FMT" "$OUT_DIR/fmt.log" cargo fmt --check; then
+    echo "WARNING: cargo fmt --check or its log capture failed" >&2
+    overall_ok=0
+    gate_ok=0
+  fi
+  run_gate_step "BUILD" "$OUT_DIR/build.log" cargo build --workspace || true
+  if [[ "$LAST_CMD_EXIT" -ne 0 ]]; then
+    echo "COMPILE_STATUS=failed" >> "$META_FILE"
+    echo "FULL_GATE_STATUS=not_run" >> "$META_FILE"
+    echo "NOT_RUN_REASON=prerequisite cargo build --workspace failed (exit $LAST_CMD_EXIT, tee $LAST_CAPTURE_EXIT)" >> "$META_FILE"
+    echo "ERROR: prerequisite workspace build failed for $PHASE (exit $LAST_CMD_EXIT, tee $LAST_CAPTURE_EXIT); stopping tests for this snapshot." >&2
+    exit 1
+  elif [[ "$LAST_CAPTURE_EXIT" -ne 0 ]]; then
+    echo "WARNING: cargo build --workspace exited 0 for $PHASE but log capture failed (tee exit $LAST_CAPTURE_EXIT); retaining failure and continuing." >&2
+    overall_ok=0
+    gate_ok=0
+  fi
 fi
-if [[ "${status[0]}" -ne 0 ]]; then
+
+run_gate_step "COMPILE_TESTS" "$OUT_DIR/compile.log" cargo test -p chunker-core --test merge_test --no-run || true
+if [[ "$LAST_CMD_EXIT" -ne 0 ]]; then
   echo "COMPILE_STATUS=failed" >> "$META_FILE"
   echo "FULL_GATE_STATUS=not_run" >> "$META_FILE"
-  echo "ERROR: compilation failed for $PHASE (exit ${status[0]}); stopping tests for this snapshot and marking cases not_run." >&2
-  exit "${status[0]}"
+  echo "NOT_RUN_REASON=prerequisite cargo test -p chunker-core --test merge_test --no-run failed (exit $LAST_CMD_EXIT, tee $LAST_CAPTURE_EXIT)" >> "$META_FILE"
+  echo "ERROR: compilation failed for $PHASE (exit $LAST_CMD_EXIT, tee $LAST_CAPTURE_EXIT); stopping tests for this snapshot and marking cases not_run." >&2
+  exit 1
+elif [[ "$LAST_CAPTURE_EXIT" -ne 0 ]]; then
+  echo "WARNING: test compilation exited 0 for $PHASE but log capture failed (tee exit $LAST_CAPTURE_EXIT); retaining failure and continuing." >&2
+  overall_ok=0
+  gate_ok=0
 fi
 echo "COMPILE_STATUS=ok" >> "$META_FILE"
 
-# 3. Test execution stage (capture individual test exits cleanly via PIPESTATUS)
+# 3. Test execution stage (capture individual Cargo and tee exits via PIPESTATUS)
 export CHUNKER_REQUIRE_CASE_INSENSITIVE=1
 for t in "${TESTS[@]}"; do
   echo "=== Running ($PHASE): $t ==="
@@ -160,42 +239,57 @@ for t in "${TESTS[@]}"; do
   cargo test -p chunker-core --test merge_test -- "$t" --exact --nocapture 2>&1 | tee "$OUT_DIR/${t}.log"
   status=("${PIPESTATUS[@]}")
   set -e
+  printf "%s\t%s\t%s\n" "$t" "${status[0]}" "${status[1]}" >> "$CASES_FILE"
   if [[ "${status[1]}" -ne 0 ]]; then
-    echo "ERROR: tee failed writing $OUT_DIR/${t}.log (exit ${status[1]})" >&2
-    exit "${status[1]}"
+    echo "WARNING: tee failed writing $OUT_DIR/${t}.log (cargo_exit=${status[0]}, tee_exit=${status[1]})" >&2
+    overall_ok=0
+  elif [[ "$PHASE" == "after" && "${status[0]}" -ne 0 ]]; then
+    echo "WARNING: macOS after spelling test failed: $t (exit ${status[0]})" >&2
+    overall_ok=0
   fi
-  printf "%s\t%s\n" "$t" "${status[0]}" >> "$CASES_FILE"
 done
 
-# 4. Full Cargo gate (fixed snapshot only)
+# 4. Clippy, exact directory-symlink tests BEFORE workspace test, then workspace test (fixed snapshot only)
 if [[ "$RUN_FULL_GATE" == "1" ]]; then
-  gate_ok=1
-  : > "$OUT_DIR/full-gate.log"
-  for step_name in fmt build clippy workspace_test; do
+  : > "$OUT_DIR/dirsym_cases.tsv"
+
+  if ! run_gate_step "CLIPPY" "$OUT_DIR/clippy.log" cargo clippy --workspace --all-targets -- -D warnings; then
+    echo "WARNING: cargo clippy or its log capture failed" >&2
+    overall_ok=0
+    gate_ok=0
+  fi
+
+  for dt in "${DIRSYM_TESTS[@]}"; do
+    echo "=== Running ($PHASE exact dir-symlink): $dt ==="
     set +e
-    case "$step_name" in
-      fmt) cargo fmt --check 2>&1 | tee -a "$OUT_DIR/full-gate.log" ;;
-      build) cargo build --workspace 2>&1 | tee -a "$OUT_DIR/full-gate.log" ;;
-      clippy) cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee -a "$OUT_DIR/full-gate.log" ;;
-      workspace_test) cargo test --workspace -- --nocapture 2>&1 | tee -a "$OUT_DIR/full-gate.log" ;;
-    esac
+    cargo test -p chunker-core --test merge_test -- "$dt" --exact --nocapture 2>&1 | tee "$OUT_DIR/${dt}.log"
     status=("${PIPESTATUS[@]}")
     set -e
+    printf "%s\t%s\t%s\n" "$dt" "${status[0]}" "${status[1]}" >> "$OUT_DIR/dirsym_cases.tsv"
     if [[ "${status[1]}" -ne 0 ]]; then
-      echo "ERROR: tee failed writing $OUT_DIR/full-gate.log (exit ${status[1]})" >&2
-      exit "${status[1]}"
-    fi
-    if [[ "${status[0]}" -ne 0 ]]; then
-      gate_ok=0
-      echo "FULL_GATE_STEP_FAILED[${step_name}]=${status[0]}" >> "$OUT_DIR/full-gate.log"
+      echo "WARNING: tee failed writing $OUT_DIR/${dt}.log (cargo_exit=${status[0]}, tee_exit=${status[1]})" >&2
+      overall_ok=0
+    elif [[ "${status[0]}" -ne 0 ]]; then
+      echo "WARNING: exact dir-symlink test failed: $dt (exit ${status[0]})" >&2
+      overall_ok=0
     fi
   done
+
+  if ! run_gate_step "WORKSPACE_TEST" "$OUT_DIR/workspace_test.log" cargo test --workspace --no-fail-fast -- --nocapture; then
+    echo "WARNING: cargo test --workspace or its log capture failed" >&2
+    overall_ok=0
+    gate_ok=0
+  fi
+
   if [[ "$gate_ok" -eq 1 ]]; then
     echo "FULL_GATE_STATUS=ok" >> "$META_FILE"
   else
     echo "FULL_GATE_STATUS=failed" >> "$META_FILE"
-    exit 1
   fi
 else
   echo "FULL_GATE_STATUS=not_applicable" >> "$META_FILE"
+fi
+
+if [[ "$overall_ok" -ne 1 ]]; then
+  exit 1
 fi

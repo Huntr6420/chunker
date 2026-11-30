@@ -1929,7 +1929,7 @@ fn probe_symlink_kind_1314(
     }
     let result = match make_link(&probe_target, &probe_link) {
         Ok(()) => {
-            if is_dir_probe {
+            if cfg!(windows) && is_dir_probe {
                 std::fs::remove_dir(&probe_link).expect("probe dir symlink cleanup must succeed");
             } else {
                 std::fs::remove_file(&probe_link).expect("probe file symlink cleanup must succeed");
