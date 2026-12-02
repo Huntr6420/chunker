@@ -381,7 +381,9 @@ passed Windows review and reached GitHub `main` at `0b3a249`, with verification 
 - Windows compatibility rejects some legal Linux filename characters. Filesystem name-length limits apply (plan Task 9).
 - No-force merge has a small final existence-check-to-rename race (plan Tasks 7 and 9). Task 7’s rename note
   only says replacement is platform-dependent.
-- Fixed I/O buffers, but manifest metadata grows with chunk count. Total memory has no fixed ceiling (spec rev 2 §2).
+- Chunk payload I/O buffers are fixed (spec rev 2 §2). `load_manifest` parses buffered JSON into an in-memory
+  `Manifest` before validation. With no explicit manifest file-size cap, many chunk records or unusually large
+  field values can consume substantial memory during parsing. README records this v1 limit.
 - Non-UTF-8 paths are rejected.
 - `load_manifest` treats any existing file as a manifest. Pass a directory for nonempty `verify_bundle` inputs
   because it joins chunk names onto the original argument.
