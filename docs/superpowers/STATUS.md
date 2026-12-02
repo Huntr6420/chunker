@@ -14,6 +14,12 @@ Check `git status --short --branch` and `git log -5 --oneline` for live checkout
 
 See the [Task 11 evidence](EVIDENCE.md#task-11-ci-and-final-review-2026-12-03) for the validation, PR, and post-merge checks.
 
+The owner chose GPL version 3 for the source-only `v0.1.0` release. A clean Windows clone at `819303d` installed
+successfully with `cargo install --path cli --locked` using a temporary install root, and the installed binary's
+`--help` exited 0. Cargo warned that the lockfile pins yanked `pin-project-lite` 0.2.17 through a WebAssembly
+dependency. The native CLI dependency trees inspected for Windows, Ubuntu, and macOS omit it. The owner will
+commit the release preparation changes and tag only the exact commit after all three hosted jobs pass.
+
 Approved scope adds a push trigger for `main` and `codex/task-11-ci`, plus a pull request trigger targeting `main`.
 Use the pinned Cargo gate on Windows and Linux and on macOS where available. Keep the 10 GiB test opt-in and leave
 benchmarks and `.gitattributes` outside Task 11. Check the Windows junction and Unix `link/..` cases on the new commit,
