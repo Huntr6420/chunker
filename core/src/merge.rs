@@ -413,6 +413,62 @@ fn ensure_destination_absent(destination: &Path) -> Result<(), ChunkerError> {
     }
 }
 
+enum DefaultOutputRoute {
+    SafeParent,
+    Canonicalize { use_cur_dir_fallback: bool },
+    LiteralRoot,
+}
+
+fn classify_default_output_route(bundle: &Path) -> DefaultOutputRoute {
+    if bundle.as_os_str().is_empty() {
+        return DefaultOutputRoute::Canonicalize {
+            use_cur_dir_fallback: true,
+        };
+    }
+    match bundle.components().next_back() {
+        Some(std::path::Component::CurDir | std::path::Component::ParentDir) => {
+            DefaultOutputRoute::Canonicalize {
+                use_cur_dir_fallback: false,
+            }
+        }
+        Some(std::path::Component::RootDir) => DefaultOutputRoute::LiteralRoot,
+        _ => DefaultOutputRoute::SafeParent,
+    }
+}
+
+fn parent_from_resolved_bundle(bundle: &Path, resolved: &Path) -> Result<PathBuf, ChunkerError> {
+    resolved.parent().map(Path::to_path_buf).ok_or_else(|| {
+        ChunkerError::InvalidArgument(format!(
+            "Cannot determine default output directory beside root bundle path: {}. Specify --output.",
+            bundle.display()
+        ))
+    })
+}
+
+fn resolve_default_output_parent_with<C>(
+    bundle: &Path,
+    mut canonicalize_bundle: C,
+) -> Result<PathBuf, ChunkerError>
+where
+    C: FnMut(&Path) -> std::io::Result<PathBuf>,
+{
+    match classify_default_output_route(bundle) {
+        DefaultOutputRoute::SafeParent => Ok(safe_parent(bundle).to_path_buf()),
+        DefaultOutputRoute::LiteralRoot => parent_from_resolved_bundle(bundle, bundle),
+        DefaultOutputRoute::Canonicalize {
+            use_cur_dir_fallback,
+        } => {
+            let target = if use_cur_dir_fallback {
+                Path::new(".")
+            } else {
+                bundle
+            };
+            let resolved = canonicalize_bundle(target)?;
+            parent_from_resolved_bundle(bundle, &resolved)
+        }
+    }
+}
+
 /// Merges chunk files from a bundle directory back into the original file.
 ///
 /// If `output` is `None`, the original filename is placed beside the bundle directory.
@@ -434,6 +490,7 @@ where
         force,
         cancel_token,
         |manifest, dest| ensure_not_bundle_member(bundle, manifest, dest),
+        |p| std::fs::canonicalize(p),
         on_progress,
     )
 }
@@ -458,20 +515,47 @@ where
         force,
         cancel_token,
         |manifest, dest| ensure_not_bundle_member_with_lookup(bundle, manifest, dest, &mut lookup),
+        |p| std::fs::canonicalize(p),
         on_progress,
     )
 }
 
-fn merge_bundle_inner<G, F>(
+#[cfg(test)]
+fn merge_bundle_with_canonicalize_for_test<C, F>(
+    bundle: &Path,
+    output: Option<&Path>,
+    force: bool,
+    cancel_token: Option<&Arc<AtomicBool>>,
+    canonicalize_bundle: C,
+    on_progress: F,
+) -> Result<PathBuf, ChunkerError>
+where
+    C: FnMut(&Path) -> std::io::Result<PathBuf>,
+    F: FnMut(ProgressEvent),
+{
+    merge_bundle_inner(
+        bundle,
+        output,
+        force,
+        cancel_token,
+        |manifest, dest| ensure_not_bundle_member(bundle, manifest, dest),
+        canonicalize_bundle,
+        on_progress,
+    )
+}
+
+fn merge_bundle_inner<G, C, F>(
     bundle: &Path,
     output: Option<&Path>,
     force: bool,
     cancel_token: Option<&Arc<AtomicBool>>,
     check_member: G,
+    canonicalize_bundle: C,
     on_progress: F,
 ) -> Result<PathBuf, ChunkerError>
 where
     G: FnOnce(&Manifest, &Path) -> Result<(), ChunkerError>,
+    C: FnMut(&Path) -> std::io::Result<PathBuf>,
     F: FnMut(ProgressEvent),
 {
     // 1. Cancellation check before filesystem I/O
@@ -501,7 +585,7 @@ where
     // 2. Resolve destination path
     let filename = &manifest.original_file.name;
     let destination = match output {
-        None => safe_parent(bundle).join(filename),
+        None => resolve_default_output_parent_with(bundle, canonicalize_bundle)?.join(filename),
         Some(out) => {
             if out.is_dir() {
                 out.join(filename)
@@ -728,4 +812,391 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{OriginalFileInfo, validate_manifest};
+    use crate::split::split_file;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn test_wrapper_invalid_manifest_precedes_canonicalize_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bad_manifest.chunks");
+        let child = bundle.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+
+        let bad_manifest = Manifest {
+            version: 99,
+            hash_algorithm: "blake3".to_string(),
+            original_file: OriginalFileInfo {
+                name: "orig.bin".to_string(),
+                size_bytes: 0,
+                blake3: blake3::hash(b"").to_hex().to_string(),
+            },
+            chunk_size_bytes: 1024 * 1024,
+            total_chunks: 0,
+            chunks: Vec::new(),
+        };
+        assert!(validate_manifest(&bad_manifest).is_err());
+        let manifest_json = serde_json::to_string_pretty(&bad_manifest).unwrap();
+        std::fs::write(bundle.join("manifest.json"), manifest_json).unwrap();
+
+        let bundle_arg = bundle.join("child").join("..");
+        let mut canonicalize_calls = 0usize;
+        let err = merge_bundle_with_canonicalize_for_test(
+            &bundle_arg,
+            None,
+            false,
+            None,
+            |_| {
+                canonicalize_calls += 1;
+                assert!(canonicalize_calls <= 1, "canonicalize call limit exceeded");
+                Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "distinctive injected canonicalize failure",
+                ))
+            },
+            |_| {},
+        )
+        .expect_err("invalid manifest must fail before destination resolution");
+
+        assert_eq!(canonicalize_calls, 0);
+        match err {
+            ChunkerError::InvalidManifest(ref msg) => {
+                assert_eq!(msg, "Unsupported version or hash algorithm");
+                assert_eq!(
+                    err.to_string(),
+                    "Invalid manifest: Unsupported version or hash algorithm"
+                );
+            }
+            other => panic!("expected InvalidManifest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_wrapper_valid_manifest_propagates_canonicalize_io_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+
+        let src_path = staging.join("valid_orig.bin");
+        std::fs::write(&src_path, b"valid payload bytes").unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+        let child = summary.bundle_path.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+
+        let bundle_arg = summary.bundle_path.join("child").join("..");
+        let mut canonicalize_calls = 0usize;
+        let mut events = 0usize;
+        let err = merge_bundle_with_canonicalize_for_test(
+            &bundle_arg,
+            None,
+            false,
+            None,
+            |_| {
+                canonicalize_calls += 1;
+                assert!(canonicalize_calls <= 1, "canonicalize call limit exceeded");
+                Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "distinctive injected canonicalize failure",
+                ))
+            },
+            |_| events += 1,
+        )
+        .expect_err("canonicalize I/O failure must propagate");
+
+        assert_eq!(canonicalize_calls, 1);
+        assert_eq!(events, 0);
+        match err {
+            ChunkerError::Io(ref io_err) => {
+                assert_eq!(io_err.kind(), ErrorKind::PermissionDenied);
+                assert_eq!(
+                    io_err.to_string(),
+                    "distinctive injected canonicalize failure"
+                );
+                assert_eq!(
+                    err.to_string(),
+                    "I/O error: distinctive injected canonicalize failure"
+                );
+            }
+            other => panic!("expected ChunkerError::Io, got {other:?}"),
+        }
+
+        let expected_dest = bundle_parent.join("valid_orig.bin");
+        assert_eq!(
+            std::fs::symlink_metadata(&expected_dest)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(make_tmp_path(&expected_dest))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(summary.bundle_path.join("valid_orig.bin"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(child.join("valid_orig.bin"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn test_default_output_trigger_and_no_parent_root_decision() {
+        // Trigger classification: affected relative forms, empty path, and literal roots
+        assert!(matches!(
+            classify_default_output_route(Path::new("")),
+            DefaultOutputRoute::Canonicalize {
+                use_cur_dir_fallback: true
+            }
+        ));
+        for p in [
+            ".",
+            "./",
+            "./.",
+            "..",
+            "../",
+            "../.",
+            "child/..",
+            "child/../",
+            "../..",
+        ] {
+            assert!(
+                matches!(
+                    classify_default_output_route(Path::new(p)),
+                    DefaultOutputRoute::Canonicalize {
+                        use_cur_dir_fallback: false
+                    }
+                ),
+                "expected Canonicalize for `{p}`"
+            );
+        }
+
+        // Ordinary named paths (including `bundle/.` and `bundle..`) keep safe_parent route
+        for p in [
+            "bundle.chunks",
+            "bundle.chunks/",
+            "sub/bundle.chunks",
+            "bundle/.",
+            "bundle/./",
+            "sub/bundle/.",
+            "bundle..",
+            "/abs/bundle.chunks",
+        ] {
+            assert!(
+                matches!(
+                    classify_default_output_route(Path::new(p)),
+                    DefaultOutputRoute::SafeParent
+                ),
+                "expected SafeParent for `{p}`"
+            );
+        }
+
+        // Empty input resolves as `.` (never forwards `""` to canonicalize)
+        let mut seen_targets = Vec::new();
+        let resolved_parent = resolve_default_output_parent_with(Path::new(""), |p| {
+            seen_targets.push(p.to_path_buf());
+            Ok(PathBuf::from("/parent/my.chunks"))
+        })
+        .unwrap();
+        assert_eq!(seen_targets, vec![PathBuf::from(".")]);
+        assert_eq!(
+            resolved_parent.as_os_str(),
+            Path::new("/parent").as_os_str()
+        );
+
+        // Literal root `/` uses the no-parent route without canonicalizing
+        assert!(matches!(
+            classify_default_output_route(Path::new("/")),
+            DefaultOutputRoute::LiteralRoot
+        ));
+
+        // Synthetic resolved no-parent root error decision for dot-component path (injection-only)
+        let mut dot_root_calls = 0usize;
+        let err = resolve_default_output_parent_with(Path::new("."), |_| {
+            dot_root_calls += 1;
+            Ok(PathBuf::from("/"))
+        })
+        .expect_err("resolved root with no parent must be rejected");
+        assert_eq!(dot_root_calls, 1);
+        match err {
+            ChunkerError::InvalidArgument(ref msg) => {
+                assert_eq!(
+                    msg,
+                    "Cannot determine default output directory beside root bundle path: .. Specify --output."
+                );
+                assert_eq!(
+                    err.to_string(),
+                    "Invalid argument: Cannot determine default output directory beside root bundle path: .. Specify --output."
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        let mut lit_root_calls = 0usize;
+        let lit_root_err = resolve_default_output_parent_with(Path::new("/"), |_| {
+            lit_root_calls += 1;
+            Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "canonicalizer must not run for literal root",
+            ))
+        })
+        .expect_err("literal root must be rejected");
+        assert_eq!(lit_root_calls, 0);
+        assert!(matches!(lit_root_err, ChunkerError::InvalidArgument(_)));
+
+        #[cfg(windows)]
+        {
+            // Literal Windows drive & UNC roots classify as LiteralRoot and call canonicalizer 0 times
+            for root in [r"C:\", r"C:\.", r"\\?\C:\", r"\\server\share\"] {
+                assert!(
+                    matches!(
+                        classify_default_output_route(Path::new(root)),
+                        DefaultOutputRoute::LiteralRoot
+                    ),
+                    "expected LiteralRoot for Windows root `{root}`"
+                );
+                let mut calls = 0usize;
+                let root_err = resolve_default_output_parent_with(Path::new(root), |_| {
+                    calls += 1;
+                    Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "canonicalizer must not run for literal Windows root",
+                    ))
+                })
+                .expect_err("literal Windows root must be rejected");
+                assert_eq!(calls, 0);
+                assert!(matches!(root_err, ChunkerError::InvalidArgument(_)));
+            }
+            // Drive-relative `C:` and `C:.` both parse as `[Component::Prefix(Disk('C'))]` on Windows
+            // (Rust drops trailing `.` after `Prefix` as well), so neither retains `CurDir` or classifies as `RootDir`.
+            assert_eq!(Path::new("C:.").components().count(), 1);
+            assert!(matches!(
+                Path::new("C:.").components().next_back(),
+                Some(std::path::Component::Prefix(_))
+            ));
+            assert!(matches!(
+                classify_default_output_route(Path::new("C:")),
+                DefaultOutputRoute::SafeParent
+            ));
+            assert!(matches!(
+                classify_default_output_route(Path::new("C:.")),
+                DefaultOutputRoute::SafeParent
+            ));
+
+            let mut win_dot_calls = 0usize;
+            let win_root_err = resolve_default_output_parent_with(Path::new(".."), |_| {
+                win_dot_calls += 1;
+                Ok(PathBuf::from(r"\\?\C:\"))
+            })
+            .expect_err("resolved Windows root with no parent must be rejected");
+            assert_eq!(win_dot_calls, 1);
+            match win_root_err {
+                ChunkerError::InvalidArgument(ref msg) => {
+                    assert_eq!(
+                        msg,
+                        "Cannot determine default output directory beside root bundle path: ... Specify --output."
+                    );
+                }
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_wrapper_forced_omitted_output_passes_resolved_dest_to_force_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+
+        let data = b"forced omitted output guard destination check";
+        let src_path = staging.join("guarded.bin");
+        std::fs::write(&src_path, data).unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+        let child = summary.bundle_path.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+
+        let bundle_arg = summary.bundle_path.join("child").join("..");
+        let mut guard_seen_dest: Option<PathBuf> = None;
+        let returned = merge_bundle_inner(
+            &bundle_arg,
+            None,
+            true,
+            None,
+            |manifest, dest| {
+                guard_seen_dest = Some(dest.to_path_buf());
+                ensure_not_bundle_member(&bundle_arg, manifest, dest)
+            },
+            |p| std::fs::canonicalize(p),
+            |_| {},
+        )
+        .expect("forced omitted-output merge must succeed");
+
+        let expected_canon = std::fs::canonicalize(&bundle_parent)
+            .unwrap()
+            .join("guarded.bin");
+        assert_eq!(
+            guard_seen_dest.as_deref().map(Path::as_os_str),
+            Some(expected_canon.as_os_str())
+        );
+        assert_eq!(returned.as_os_str(), expected_canon.as_os_str());
+        assert_eq!(
+            std::fs::canonicalize(&returned).unwrap(),
+            std::fs::canonicalize(bundle_parent.join("guarded.bin")).unwrap()
+        );
+        assert!(bundle_parent.join("guarded.bin").is_file());
+    }
+
+    #[test]
+    fn test_literal_roots_reject_without_canonicalizing() {
+        #[cfg(windows)]
+        let roots: &[&str] = &[r"/", r"C:\", r"C:\.", r"\\?\C:\", r"\\server\share\"];
+        #[cfg(not(windows))]
+        let roots: &[&str] = &["/"];
+
+        for &raw in roots {
+            let root = Path::new(raw);
+            let mut calls = 0usize;
+            let res = resolve_default_output_parent_with(root, |_| {
+                calls += 1;
+                assert!(calls <= 1, "canonicalize call limit exceeded for `{raw}`");
+                Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "distinctive root canonicalize injection",
+                ))
+            });
+
+            assert_eq!(
+                calls, 0,
+                "literal root `{raw}` must reject without calling canonicalize"
+            );
+            let expected_inner = format!(
+                "Cannot determine default output directory beside root bundle path: {}. Specify --output.",
+                root.display()
+            );
+            let expected_display = format!("Invalid argument: {expected_inner}");
+            match res {
+                Err(ref err @ ChunkerError::InvalidArgument(ref msg)) => {
+                    assert_eq!(msg, &expected_inner);
+                    assert_eq!(err.to_string(), expected_display);
+                }
+                other => panic!("expected InvalidArgument for `{raw}`, got {other:?}"),
+            }
+        }
+    }
 }

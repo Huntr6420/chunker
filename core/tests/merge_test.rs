@@ -4307,3 +4307,751 @@ fn test_wrapper_forced_merge_allows_distinct_case_and_hard_link_on_case_sensitiv
 
     write_stderr_marker(&format!("{TEST_NAME}: completed"));
 }
+
+// -----------------------------------------------------------------------------
+// Default-output resolution regressions, controls, and intermediate-link tests
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+struct DirEntrySnapshot {
+    name: String,
+    is_file: bool,
+    is_dir: bool,
+    is_symlink: bool,
+    contents: Option<Vec<u8>>,
+}
+
+fn snapshot_dir_entries(dir: &Path) -> Vec<DirEntrySnapshot> {
+    let mut out = Vec::new();
+    for entry_res in std::fs::read_dir(dir).expect("read_dir for directory snapshot") {
+        let entry = entry_res.expect("dir entry");
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).expect("symlink_metadata for snapshot");
+        let file_type = meta.file_type();
+        let is_symlink = file_type.is_symlink();
+        let is_file = file_type.is_file();
+        let is_dir = file_type.is_dir();
+        let contents = if is_file {
+            Some(read_fixture(&path))
+        } else {
+            None
+        };
+        out.push(DirEntrySnapshot {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_file,
+            is_dir,
+            is_symlink,
+            contents,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn create_staged_bundle(
+    staging_dir: &Path,
+    bundle_parent: &Path,
+    filename: &str,
+    data: &[u8],
+    chunk_size: u64,
+) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(staging_dir).unwrap();
+    std::fs::create_dir_all(bundle_parent).unwrap();
+    let src_path = staging_dir.join(filename);
+    std::fs::write(&src_path, data).unwrap();
+    let summary = split_file(&src_path, bundle_parent, chunk_size, None, |_| {}).unwrap();
+    (src_path, summary.bundle_path)
+}
+
+fn run_omitted_output_child_case(
+    test_name: &str,
+    child_cwd: &Path,
+    bundle_arg: &Path,
+    expected_dest: &Path,
+    expect_canonical_spelling: bool,
+    original_data: &[u8],
+    extra_dirs_to_snapshot: &[&Path],
+) {
+    const CHILD_ENV: &str = "CHUNKER_DEFAULT_OUT_CHILD";
+    const CWD_ENV: &str = "CHUNKER_DEFAULT_OUT_CWD";
+    const ARG_ENV: &str = "CHUNKER_DEFAULT_OUT_ARG";
+    const EXP_ENV: &str = "CHUNKER_DEFAULT_OUT_EXPECTED";
+    const CANON_SPELLING_ENV: &str = "CHUNKER_DEFAULT_OUT_CANON_SPELLING";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let cwd = PathBuf::from(std::env::var_os(CWD_ENV).unwrap());
+        let arg = PathBuf::from(std::env::var_os(ARG_ENV).unwrap());
+        let expected = PathBuf::from(std::env::var_os(EXP_ENV).unwrap());
+        let require_canon_spelling = std::env::var(CANON_SPELLING_ENV).unwrap() == "1";
+
+        std::env::set_current_dir(&cwd).expect("child set_current_dir");
+        let returned = merge_bundle(&arg, None, false, None, |_| {})
+            .expect("omitted-output merge must succeed in child");
+
+        let canon_ret = std::fs::canonicalize(&returned).expect("canonicalize returned dest");
+        let canon_exp = std::fs::canonicalize(&expected).expect("canonicalize expected dest");
+        assert_eq!(
+            canon_ret, canon_exp,
+            "{test_name}: returned path must resolve to expected sibling destination"
+        );
+        if require_canon_spelling {
+            assert_eq!(
+                returned.as_os_str(),
+                canon_exp.as_os_str(),
+                "{test_name}: affected form must return canonical absolute path spelling"
+            );
+        }
+        write_stderr_marker(&format!("{test_name}: child completed"));
+        return;
+    }
+
+    assert_eq!(
+        std::fs::symlink_metadata(expected_dest).unwrap_err().kind(),
+        ErrorKind::NotFound,
+        "{test_name}: expected sibling destination must be absent before merge"
+    );
+
+    let pre_snapshots: Vec<(&Path, Vec<DirEntrySnapshot>)> = extra_dirs_to_snapshot
+        .iter()
+        .map(|d| (*d, snapshot_dir_entries(d)))
+        .collect();
+
+    let exe = std::env::current_exe().expect("current_exe for default-output child");
+    let out = std::process::Command::new(exe)
+        .current_dir(child_cwd)
+        .env(CHILD_ENV, "1")
+        .env(CWD_ENV, child_cwd)
+        .env(ARG_ENV, bundle_arg)
+        .env(EXP_ENV, expected_dest)
+        .env(
+            CANON_SPELLING_ENV,
+            if expect_canonical_spelling { "1" } else { "0" },
+        )
+        .args(["--exact", test_name, "--nocapture"])
+        .output()
+        .expect("spawn default-output child process");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let expected_marker = format!("{test_name}: child completed");
+    assert!(
+        out.status.success(),
+        "{test_name}: child process failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        stderr
+    );
+    assert!(
+        stderr.contains(&expected_marker),
+        "{test_name}: missing child completion marker `{expected_marker}` in stderr:\n{stderr}"
+    );
+
+    assert!(
+        expected_dest.is_file(),
+        "{test_name}: restored sibling file must exist at {}",
+        expected_dest.display()
+    );
+    assert_eq!(read_fixture(expected_dest), original_data);
+
+    for (dir, pre) in pre_snapshots {
+        let post = snapshot_dir_entries(dir);
+        assert_eq!(
+            post,
+            pre,
+            "{test_name}: directory contents modified inside {}",
+            dir.display()
+        );
+    }
+
+    write_stderr_marker(&format!("{test_name}: completed"));
+}
+
+#[test]
+fn test_wrapper_default_output_dot_from_bundle() {
+    const TEST_NAME: &str = "test_wrapper_default_output_dot_from_bundle";
+    if std::env::var_os("CHUNKER_DEFAULT_OUT_CHILD").is_some() {
+        run_omitted_output_child_case(
+            TEST_NAME,
+            Path::new("."),
+            Path::new("."),
+            Path::new("."),
+            true,
+            &[],
+            &[],
+        );
+        return;
+    }
+    let temp = common::make_temp_dir();
+    let staging = temp.path().join("src_staging");
+    let bundle_parent = temp.path().join("bundle_parent");
+    let data = common::seeded_bytes(8101, 2048 + 17);
+    let (src_path, bundle) =
+        create_staged_bundle(&staging, &bundle_parent, "dot_orig.bin", &data, 1024 * 1024);
+    assert!(src_path.is_file());
+    let expected_dest = bundle_parent.join("dot_orig.bin");
+    run_omitted_output_child_case(
+        TEST_NAME,
+        &bundle,
+        Path::new("."),
+        &expected_dest,
+        true,
+        &data,
+        &[&bundle],
+    );
+    assert_eq!(read_fixture(&src_path), data);
+}
+
+#[test]
+fn test_wrapper_default_output_dotdot_from_child() {
+    const TEST_NAME: &str = "test_wrapper_default_output_dotdot_from_child";
+    if std::env::var_os("CHUNKER_DEFAULT_OUT_CHILD").is_some() {
+        run_omitted_output_child_case(
+            TEST_NAME,
+            Path::new("."),
+            Path::new(".."),
+            Path::new("."),
+            true,
+            &[],
+            &[],
+        );
+        return;
+    }
+    let temp = common::make_temp_dir();
+    let staging = temp.path().join("src_staging");
+    let bundle_parent = temp.path().join("bundle_parent");
+    let data = common::seeded_bytes(8102, 2048 + 31);
+    let (src_path, bundle) = create_staged_bundle(
+        &staging,
+        &bundle_parent,
+        "dotdot_orig.bin",
+        &data,
+        1024 * 1024,
+    );
+    let child = bundle.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let expected_dest = bundle_parent.join("dotdot_orig.bin");
+    run_omitted_output_child_case(
+        TEST_NAME,
+        &child,
+        Path::new(".."),
+        &expected_dest,
+        true,
+        &data,
+        &[&bundle, &child],
+    );
+    assert_eq!(read_fixture(&src_path), data);
+}
+
+#[test]
+fn test_wrapper_default_output_child_dotdot_from_bundle() {
+    const TEST_NAME: &str = "test_wrapper_default_output_child_dotdot_from_bundle";
+    if std::env::var_os("CHUNKER_DEFAULT_OUT_CHILD").is_some() {
+        run_omitted_output_child_case(
+            TEST_NAME,
+            Path::new("."),
+            Path::new("child/.."),
+            Path::new("."),
+            true,
+            &[],
+            &[],
+        );
+        return;
+    }
+    let temp = common::make_temp_dir();
+    let staging = temp.path().join("src_staging");
+    let bundle_parent = temp.path().join("bundle_parent");
+    let data = common::seeded_bytes(8103, 2048 + 47);
+    let (src_path, bundle) = create_staged_bundle(
+        &staging,
+        &bundle_parent,
+        "child_dotdot.bin",
+        &data,
+        1024 * 1024,
+    );
+    let child = bundle.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let expected_dest = bundle_parent.join("child_dotdot.bin");
+    run_omitted_output_child_case(
+        TEST_NAME,
+        &bundle,
+        &PathBuf::from("child").join(".."),
+        &expected_dest,
+        true,
+        &data,
+        &[&bundle, &child],
+    );
+    assert_eq!(read_fixture(&src_path), data);
+}
+
+#[test]
+fn test_wrapper_default_output_dotdot_dotdot_from_grandchild() {
+    const TEST_NAME: &str = "test_wrapper_default_output_dotdot_dotdot_from_grandchild";
+    if std::env::var_os("CHUNKER_DEFAULT_OUT_CHILD").is_some() {
+        run_omitted_output_child_case(
+            TEST_NAME,
+            Path::new("."),
+            Path::new("../.."),
+            Path::new("."),
+            true,
+            &[],
+            &[],
+        );
+        return;
+    }
+    let temp = common::make_temp_dir();
+    let staging = temp.path().join("src_staging");
+    let bundle_parent = temp.path().join("bundle_parent");
+    let data = common::seeded_bytes(8104, 2048 + 59);
+    let (src_path, bundle) = create_staged_bundle(
+        &staging,
+        &bundle_parent,
+        "grandchild.bin",
+        &data,
+        1024 * 1024,
+    );
+    let child = bundle.join("child");
+    let grandchild = child.join("grandchild");
+    std::fs::create_dir_all(&grandchild).unwrap();
+    let expected_dest = bundle_parent.join("grandchild.bin");
+    run_omitted_output_child_case(
+        TEST_NAME,
+        &grandchild,
+        &PathBuf::from("..").join(".."),
+        &expected_dest,
+        true,
+        &data,
+        &[&bundle, &child, &grandchild],
+    );
+    assert_eq!(read_fixture(&src_path), data);
+}
+
+#[test]
+fn test_wrapper_default_output_empty_core_path_from_bundle() {
+    const TEST_NAME: &str = "test_wrapper_default_output_empty_core_path_from_bundle";
+    if std::env::var_os("CHUNKER_DEFAULT_OUT_CHILD").is_some() {
+        run_omitted_output_child_case(
+            TEST_NAME,
+            Path::new("."),
+            Path::new(""),
+            Path::new("."),
+            true,
+            &[],
+            &[],
+        );
+        return;
+    }
+    let temp = common::make_temp_dir();
+    let staging = temp.path().join("src_staging");
+    let bundle_parent = temp.path().join("bundle_parent");
+    let data = common::seeded_bytes(8105, 1024 + 73);
+    let (src_path, bundle) = create_staged_bundle(
+        &staging,
+        &bundle_parent,
+        "empty_arg.bin",
+        &data,
+        1024 * 1024,
+    );
+    let expected_dest = bundle_parent.join("empty_arg.bin");
+    run_omitted_output_child_case(
+        TEST_NAME,
+        &bundle,
+        Path::new(""),
+        &expected_dest,
+        true,
+        &data,
+        &[&bundle],
+    );
+    assert_eq!(read_fixture(&src_path), data);
+}
+
+fn run_spelling_control_child_case(
+    test_name: &str,
+    child_cwd: &Path,
+    bundle_arg: &Path,
+    expected_exact: &Path,
+    expected_real: &Path,
+    original_data: &[u8],
+    bundle_dir: &Path,
+) {
+    const CHILD_ENV: &str = "CHUNKER_SPELLING_CTRL_CHILD";
+    const CWD_ENV: &str = "CHUNKER_SPELLING_CWD";
+    const ARG_ENV: &str = "CHUNKER_SPELLING_ARG";
+    const EXACT_ENV: &str = "CHUNKER_SPELLING_EXACT";
+    const REAL_ENV: &str = "CHUNKER_SPELLING_REAL";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let cwd = PathBuf::from(std::env::var_os(CWD_ENV).unwrap());
+        let arg = PathBuf::from(std::env::var_os(ARG_ENV).unwrap());
+        let expected_exact = PathBuf::from(std::env::var_os(EXACT_ENV).unwrap());
+        let expected_real = PathBuf::from(std::env::var_os(REAL_ENV).unwrap());
+
+        std::env::set_current_dir(&cwd).expect("child set_current_dir");
+        let returned =
+            merge_bundle(&arg, None, false, None, |_| {}).expect("control merge must succeed");
+        assert_eq!(
+            returned.as_os_str(),
+            expected_exact.as_os_str(),
+            "{test_name}: exact returned spelling changed before canonicalization"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&returned).unwrap(),
+            std::fs::canonicalize(&expected_real).unwrap(),
+            "{test_name}: canonicalized destination mismatch"
+        );
+        write_stderr_marker(&format!("{test_name}: child completed"));
+        return;
+    }
+
+    assert_eq!(
+        std::fs::symlink_metadata(expected_real).unwrap_err().kind(),
+        ErrorKind::NotFound,
+        "{test_name}: expected destination must be absent before merge"
+    );
+    let pre = snapshot_dir_entries(bundle_dir);
+
+    let exe = std::env::current_exe().expect("current_exe for spelling control");
+    let out = std::process::Command::new(&exe)
+        .current_dir(child_cwd)
+        .env(CHILD_ENV, "1")
+        .env(CWD_ENV, child_cwd)
+        .env(ARG_ENV, bundle_arg)
+        .env(EXACT_ENV, expected_exact)
+        .env(REAL_ENV, expected_real)
+        .args(["--exact", test_name, "--nocapture"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let expected_child_marker = format!("{test_name}: child completed");
+    assert!(
+        out.status.success(),
+        "{test_name}: child failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        stderr
+    );
+    assert!(
+        stderr.contains(&expected_child_marker),
+        "{test_name}: missing child completion marker `{expected_child_marker}` in stderr:\n{stderr}"
+    );
+    assert!(expected_real.is_file());
+    assert_eq!(read_fixture(expected_real), original_data);
+    assert_eq!(snapshot_dir_entries(bundle_dir), pre);
+    write_stderr_marker(&format!("{test_name}: completed"));
+}
+
+#[test]
+fn test_wrapper_default_output_preserves_bundle_dot_spelling() {
+    const TEST_NAME: &str = "test_wrapper_default_output_preserves_bundle_dot_spelling";
+    if std::env::var_os("CHUNKER_SPELLING_CTRL_CHILD").is_some() {
+        run_spelling_control_child_case(
+            TEST_NAME,
+            Path::new("."),
+            Path::new("."),
+            Path::new("."),
+            Path::new("."),
+            &[],
+            Path::new("."),
+        );
+        return;
+    }
+
+    let temp = common::make_temp_dir();
+    let staging = temp.path().join("stage_dot");
+    let parent = temp.path().join("ctrl_dot_parent");
+    let data = common::seeded_bytes(8201, 512);
+    let (_, bundle) = create_staged_bundle(&staging, &parent, "dot_ctrl.bin", &data, 1024 * 1024);
+    let expected_real = parent.join("dot_ctrl.bin");
+    let arg = PathBuf::from("dot_ctrl.bin.chunks").join(".");
+    let expected_exact = PathBuf::from(".").join("dot_ctrl.bin");
+
+    run_spelling_control_child_case(
+        TEST_NAME,
+        &parent,
+        &arg,
+        &expected_exact,
+        &expected_real,
+        &data,
+        &bundle,
+    );
+}
+
+#[test]
+fn test_wrapper_default_output_preserves_relative_named_spelling() {
+    const TEST_NAME: &str = "test_wrapper_default_output_preserves_relative_named_spelling";
+    if std::env::var_os("CHUNKER_SPELLING_CTRL_CHILD").is_some() {
+        run_spelling_control_child_case(
+            TEST_NAME,
+            Path::new("."),
+            Path::new("."),
+            Path::new("."),
+            Path::new("."),
+            &[],
+            Path::new("."),
+        );
+        return;
+    }
+
+    let temp = common::make_temp_dir();
+    let staging = temp.path().join("stage_rel");
+    let root = temp.path().join("ctrl_rel_root");
+    let sub = root.join("sub");
+    let data = common::seeded_bytes(8202, 512);
+    let (_, bundle) = create_staged_bundle(&staging, &sub, "rel_ctrl.bin", &data, 1024 * 1024);
+    let expected_real = sub.join("rel_ctrl.bin");
+    let arg = PathBuf::from("sub").join("rel_ctrl.bin.chunks");
+    let expected_exact = PathBuf::from("sub").join("rel_ctrl.bin");
+
+    run_spelling_control_child_case(
+        TEST_NAME,
+        &root,
+        &arg,
+        &expected_exact,
+        &expected_real,
+        &data,
+        &bundle,
+    );
+}
+
+#[test]
+fn test_wrapper_default_output_preserves_absolute_named_spelling() {
+    const TEST_NAME: &str = "test_wrapper_default_output_preserves_absolute_named_spelling";
+
+    // Plain ordinary absolute named bundle (exact non-verbatim/original-prefix spelling preserved).
+    {
+        let temp = common::make_temp_dir();
+        let staging = temp.path().join("stage_abs_plain");
+        let parent = temp.path().join("ctrl_abs_parent");
+        let data = common::seeded_bytes(8203, 512);
+        let (_, bundle) =
+            create_staged_bundle(&staging, &parent, "abs_ctrl.bin", &data, 1024 * 1024);
+        let expected_dest = parent.join("abs_ctrl.bin");
+        assert_eq!(
+            std::fs::symlink_metadata(&expected_dest)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        let pre = snapshot_dir_entries(&bundle);
+
+        let returned =
+            merge_bundle(&bundle, None, false, None, |_| {}).expect("abs_named merge must succeed");
+        assert_eq!(
+            returned.as_os_str(),
+            expected_dest.as_os_str(),
+            "{TEST_NAME}[plain]: absolute returned spelling changed before canonicalization"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&returned).unwrap(),
+            std::fs::canonicalize(&expected_dest).unwrap()
+        );
+        assert_eq!(read_fixture(&expected_dest), data);
+        assert_eq!(snapshot_dir_entries(&bundle), pre);
+    }
+
+    // Ordinary absolute named bundle containing an internal `hop/..` before the bundle leaf
+    // (distinguishes raw SafeParent spelling from canonicalize across Windows, Linux, and macOS).
+    {
+        let temp = common::make_temp_dir();
+        let staging = temp.path().join("stage_abs_hop");
+        let parent = temp.path().join("ctrl_abs_hop_parent");
+        let data = common::seeded_bytes(8204, 512);
+        let (_, bundle) =
+            create_staged_bundle(&staging, &parent, "abs_hop.bin", &data, 1024 * 1024);
+        let hop = parent.join("hop");
+        std::fs::create_dir_all(&hop).unwrap();
+        let expected_real = parent.join("abs_hop.bin");
+        assert_eq!(
+            std::fs::symlink_metadata(&expected_real)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        let pre = snapshot_dir_entries(&bundle);
+
+        let noncanon_abs_bundle = parent.join("hop").join("..").join("abs_hop.bin.chunks");
+        let expected_exact = parent.join("hop").join("..").join("abs_hop.bin");
+        assert!(noncanon_abs_bundle.is_absolute());
+
+        let returned = merge_bundle(&noncanon_abs_bundle, None, false, None, |_| {})
+            .expect("noncanon abs_named merge must succeed");
+        assert_eq!(
+            returned.as_os_str(),
+            expected_exact.as_os_str(),
+            "{TEST_NAME}[hop]: exact non-canonical absolute spelling changed before canonicalization"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&returned).unwrap(),
+            std::fs::canonicalize(&expected_real).unwrap()
+        );
+        assert_eq!(read_fixture(&expected_real), data);
+        assert_eq!(snapshot_dir_entries(&bundle), pre);
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_default_output_intermediate_link_dotdot() {
+    const TEST_NAME: &str = "test_wrapper_default_output_intermediate_link_dotdot";
+    if std::env::var_os("CHUNKER_DEFAULT_OUT_CHILD").is_some() {
+        run_omitted_output_child_case(
+            TEST_NAME,
+            Path::new("."),
+            Path::new("link/.."),
+            Path::new("."),
+            true,
+            &[],
+            &[],
+        );
+        return;
+    }
+
+    let temp = common::make_temp_dir();
+
+    // Real target bundle with child directory; symlink/junction points to real_bundle/child.
+    let real_staging = temp.path().join("real_staging");
+    let real_parent = temp.path().join("real_area");
+    let real_data = common::seeded_bytes(8301, 1500);
+    let (_, real_bundle) = create_staged_bundle(
+        &real_staging,
+        &real_parent,
+        "real_target.bin",
+        &real_data,
+        1024 * 1024,
+    );
+    let real_child = real_bundle.join("child");
+    std::fs::create_dir_all(&real_child).unwrap();
+
+    // Distinct decoy bundle where `link` lives: lexical collapse would open decoy_wrong.bin here!
+    let decoy_staging = temp.path().join("decoy_staging");
+    let decoy_parent = temp.path().join("decoy_area");
+    let decoy_data = common::seeded_bytes(8302, 1500);
+    let (_, decoy_bundle) = create_staged_bundle(
+        &decoy_staging,
+        &decoy_parent,
+        "decoy_wrong.bin",
+        &decoy_data,
+        1024 * 1024,
+    );
+    let link_path = decoy_bundle.join("link");
+
+    #[cfg(windows)]
+    let (expected_dest, expected_data, untouched_other_dest, untouched_other_wrong) = {
+        create_dir_junction(&real_child, &link_path);
+        // Win32 normalizes `link\..` before crossing the junction, so Windows opens `decoy_bundle`.
+        (
+            decoy_parent.join("decoy_wrong.bin"),
+            decoy_data,
+            real_parent.join("real_target.bin"),
+            real_parent.join("decoy_wrong.bin"),
+        )
+    };
+    #[cfg(unix)]
+    let (expected_dest, expected_data, untouched_other_dest, untouched_other_wrong) = {
+        if !probe_symlink_kind_1314(temp.path(), TEST_NAME, create_dir_symlink, true) {
+            return;
+        }
+        create_dir_symlink(&real_child, &link_path)
+            .expect("directory symlink creation must succeed on Unix");
+        // POSIX resolves `link` before `..`, so Unix opens `real_bundle`.
+        (
+            real_parent.join("real_target.bin"),
+            real_data,
+            decoy_parent.join("decoy_wrong.bin"),
+            decoy_parent.join("real_target.bin"),
+        )
+    };
+
+    assert_eq!(
+        std::fs::symlink_metadata(&untouched_other_dest)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&untouched_other_wrong)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+
+    run_omitted_output_child_case(
+        TEST_NAME,
+        &decoy_bundle,
+        &PathBuf::from("link").join(".."),
+        &expected_dest,
+        true,
+        &expected_data,
+        &[&decoy_bundle, &real_bundle, &real_child],
+    );
+
+    assert_eq!(
+        std::fs::symlink_metadata(&untouched_other_dest)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound,
+        "{TEST_NAME}: non-selected bundle must not be merged"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&untouched_other_wrong)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound,
+        "{TEST_NAME}: output must not be placed beside non-selected parent"
+    );
+}
+
+#[test]
+fn test_wrapper_default_output_dot_force_overwrites_sibling_not_member() {
+    const TEST_NAME: &str = "test_wrapper_default_output_dot_force_overwrites_sibling_not_member";
+    if let Ok(cwd_os) = std::env::var("CHUNKER_FORCE_DOT_CWD") {
+        let cwd = PathBuf::from(cwd_os);
+        let expected = PathBuf::from(std::env::var_os("CHUNKER_FORCE_DOT_EXPECTED").unwrap());
+        std::env::set_current_dir(&cwd).expect("child set_current_dir");
+        let returned = merge_bundle(Path::new("."), None, true, None, |_| {})
+            .expect("forced omitted-output merge of . must target sibling, not bundle member");
+        let canon_exp = std::fs::canonicalize(&expected).unwrap();
+        assert_eq!(returned.as_os_str(), canon_exp.as_os_str());
+        assert_eq!(std::fs::canonicalize(&returned).unwrap(), canon_exp);
+        write_stderr_marker(&format!("{TEST_NAME}: child completed"));
+        return;
+    }
+
+    let temp = common::make_temp_dir();
+    let staging = temp.path().join("src_staging");
+    let bundle_parent = temp.path().join("bundle_parent");
+    let data = common::seeded_bytes(8401, 1024 + 99);
+    // Use "part-0000.chk" as the original filename: if `.` targeted inside the bundle,
+    // --force member protection would reject it; targeting beside the bundle succeeds.
+    let (_, bundle) = create_staged_bundle(
+        &staging,
+        &bundle_parent,
+        "part-0000.chk",
+        &data,
+        1024 * 1024,
+    );
+    let sibling_dest = bundle_parent.join("part-0000.chk");
+    std::fs::write(&sibling_dest, b"stale corrupt sibling file").unwrap();
+
+    let pre_bundle = snapshot_dir_entries(&bundle);
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .current_dir(&bundle)
+        .env("CHUNKER_FORCE_DOT_CWD", &bundle)
+        .env("CHUNKER_FORCE_DOT_EXPECTED", &sibling_dest)
+        .args(["--exact", TEST_NAME, "--nocapture"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "{TEST_NAME}: child failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        stderr
+    );
+    assert!(stderr.contains(&format!("{TEST_NAME}: child completed")));
+    assert_eq!(read_fixture(&sibling_dest), data);
+    assert_eq!(snapshot_dir_entries(&bundle), pre_bundle);
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}

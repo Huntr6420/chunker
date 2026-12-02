@@ -474,3 +474,203 @@ fn test_cli_zero_byte_split() {
         format!("Created bundle: {}\n", bundle_path.display())
     );
 }
+
+fn snapshot_cli_dir_entries(dir: &Path) -> Vec<(String, bool, bool, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    for entry_res in std::fs::read_dir(dir).unwrap() {
+        let entry = entry_res.unwrap();
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let ft = meta.file_type();
+        let contents = if ft.is_file() {
+            Some(read_file_bytes(&path))
+        } else {
+            None
+        };
+        out.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            ft.is_file(),
+            ft.is_dir(),
+            contents,
+        ));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[test]
+fn test_cli_merge_dot_from_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("src_staging");
+    let bundle_parent = temp.path().join("bundle_parent");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&bundle_parent).unwrap();
+
+    let orig_data = b"cli merge dot regression payload";
+    let src_path = staging.join("cli_dot.bin");
+    std::fs::write(&src_path, orig_data).unwrap();
+
+    let split_res = chunker_bin()
+        .args([
+            "split",
+            src_path.to_str().unwrap(),
+            "--output",
+            bundle_parent.to_str().unwrap(),
+            "--chunk-size",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(split_res.status.code(), Some(0));
+
+    let bundle = bundle_parent.join("cli_dot.bin.chunks");
+    let expected_dest = bundle_parent.join("cli_dot.bin");
+    assert_eq!(
+        std::fs::symlink_metadata(&expected_dest)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let pre_bundle = snapshot_cli_dir_entries(&bundle);
+
+    let merge_res = chunker_bin()
+        .current_dir(&bundle)
+        .args(["merge", "."])
+        .output()
+        .unwrap();
+
+    let expected_canon_dest = std::fs::canonicalize(&bundle_parent)
+        .unwrap()
+        .join("cli_dot.bin");
+    assert_eq!(merge_res.status.code(), Some(0));
+    assert!(
+        merge_res.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&merge_res.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&merge_res.stdout),
+        format!("Merged file: {}\n", expected_canon_dest.display())
+    );
+    assert!(expected_dest.is_file());
+    assert_eq!(read_file_bytes(&expected_dest), orig_data);
+    assert_eq!(snapshot_cli_dir_entries(&bundle), pre_bundle);
+    assert_eq!(read_file_bytes(&src_path), orig_data);
+}
+
+#[test]
+fn test_cli_merge_dotdot_from_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("src_staging");
+    let bundle_parent = temp.path().join("bundle_parent");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&bundle_parent).unwrap();
+
+    let orig_data = b"cli merge dotdot regression payload";
+    let src_path = staging.join("cli_dotdot.bin");
+    std::fs::write(&src_path, orig_data).unwrap();
+
+    let split_res = chunker_bin()
+        .args([
+            "split",
+            src_path.to_str().unwrap(),
+            "--output",
+            bundle_parent.to_str().unwrap(),
+            "--chunk-size",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(split_res.status.code(), Some(0));
+
+    let bundle = bundle_parent.join("cli_dotdot.bin.chunks");
+    let child = bundle.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let expected_dest = bundle_parent.join("cli_dotdot.bin");
+    assert_eq!(
+        std::fs::symlink_metadata(&expected_dest)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let pre_bundle = snapshot_cli_dir_entries(&bundle);
+    let pre_child = snapshot_cli_dir_entries(&child);
+
+    let merge_res = chunker_bin()
+        .current_dir(&child)
+        .args(["merge", ".."])
+        .output()
+        .unwrap();
+
+    let expected_canon_dest = std::fs::canonicalize(&bundle_parent)
+        .unwrap()
+        .join("cli_dotdot.bin");
+    assert_eq!(merge_res.status.code(), Some(0));
+    assert!(
+        merge_res.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&merge_res.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&merge_res.stdout),
+        format!("Merged file: {}\n", expected_canon_dest.display())
+    );
+    assert!(expected_dest.is_file());
+    assert_eq!(read_file_bytes(&expected_dest), orig_data);
+    assert_eq!(snapshot_cli_dir_entries(&bundle), pre_bundle);
+    assert_eq!(snapshot_cli_dir_entries(&child), pre_child);
+    assert_eq!(read_file_bytes(&src_path), orig_data);
+}
+
+#[test]
+fn test_cli_merge_ordinary_relative_omitted_output_control() {
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("src_staging");
+    let bundle_parent = temp.path().join("bundle_parent");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&bundle_parent).unwrap();
+
+    let orig_data = b"cli merge ordinary relative payload";
+    let src_path = staging.join("cli_rel.bin");
+    std::fs::write(&src_path, orig_data).unwrap();
+
+    let split_res = chunker_bin()
+        .args([
+            "split",
+            src_path.to_str().unwrap(),
+            "--output",
+            bundle_parent.to_str().unwrap(),
+            "--chunk-size",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(split_res.status.code(), Some(0));
+
+    let bundle = bundle_parent.join("cli_rel.bin.chunks");
+    let expected_dest = bundle_parent.join("cli_rel.bin");
+    assert_eq!(
+        std::fs::symlink_metadata(&expected_dest)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let pre_bundle = snapshot_cli_dir_entries(&bundle);
+
+    let merge_res = chunker_bin()
+        .current_dir(&bundle_parent)
+        .args(["merge", "cli_rel.bin.chunks"])
+        .output()
+        .unwrap();
+
+    let expected_exact = Path::new(".").join("cli_rel.bin");
+    assert_eq!(merge_res.status.code(), Some(0));
+    assert!(merge_res.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&merge_res.stdout),
+        format!("Merged file: {}\n", expected_exact.display())
+    );
+    assert!(expected_dest.is_file());
+    assert_eq!(read_file_bytes(&expected_dest), orig_data);
+    assert_eq!(snapshot_cli_dir_entries(&bundle), pre_bundle);
+}
