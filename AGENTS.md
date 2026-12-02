@@ -183,6 +183,7 @@ the spec, and missing tests, ordered by severity, with file and line references.
 
 - Every agent reads `AGENTS.md`, then `docs/superpowers/STATUS.md`, then only
   the spec sections and plan task relevant to the work.
+- `docs/superpowers/EVIDENCE.md` is audit material. Read it when you need to verify a historical claim or decision.
 - Git history and the files on disk are the source of truth. If `STATUS.md`
   disagrees with them, report the discrepancy and ask before acting.
 - Only the planner/reviewer (Codex) edits `STATUS.md`. Builders (Antigravity)
