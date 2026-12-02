@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - codex/task-11-ci
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+          - macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.85.0 --profile minimal --component rustfmt --component clippy
+
+      - name: Verify Rust toolchain
+        shell: bash
+        run: |
+          version_output="$(rustc --version)"
+          version_output="${version_output%$'\r'}"
+          printf '%s\n' "$version_output"
+          case "$version_output" in
+            "rustc 1.85.0" | "rustc 1.85.0 "*) ;;
+            *)
+              echo "Expected rustc 1.85.0, got: $version_output" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
