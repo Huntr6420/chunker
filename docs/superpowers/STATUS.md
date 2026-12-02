@@ -9,7 +9,7 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 2026-12-03. Pre-Task 10 audit Steps 1, 2, 3 and 4A are complete at `81add65`, `eb5952c`, `38c24d4` and `b3e6409`.
 Step 4B passed review and verification with an accepted fallback coverage gap. PR #1 merged `80ad2dd` and its notes
 (`28622e6`) at `0efaaff`, where local `main` and `origin/main` agree. The default merge-output correction
-passed Windows review and is committed at `0b3a249` on `codex/fix-merge-default-output`. PR integration is pending.
+passed Windows review and reached GitHub `main` at `0b3a249`, with verification notes at `3ddcdc6`.
 
 ## Current state
 
@@ -265,6 +265,8 @@ passed Windows review and is committed at `0b3a249` on `codex/fix-merge-default-
   - `default_out_followup_72611a78c97a4145826884b6f8413d51/followup.log` — `8FFE9D1A791BE6E81E7D03B0D6C3CC4590F23D447C0F1B86403A464E1A05137D`
   - `default_out_followup_72611a78c97a4145826884b6f8413d51/followup_final.log` — `8E5FEF12B46A7CE34E7DD5E31B79DFE76D7E63EF5A2FF40F49348557661044EA`
   - `portability_fix_56f2118c7880492aa3e1c4bfc8fba80a/portability_fix.log` — `78EFECDAB8F412DA57939E5722569FD4B1BDD515D92F9E7A2E682D76D5AB1936`
+- On 2026-12-03 the owner reported disabling the PR requirement and authorized a direct push. GitHub `main`
+  accepted the fast-forward from `0efaaff` to `3ddcdc6`, including the fix at `0b3a249`.
 
 ## Post-core product direction (2026-11-26)
 
