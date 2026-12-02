@@ -12,6 +12,407 @@ use crate::progress::{OperationKind, ProgressEvent};
 use crate::security::{make_tmp_path, safe_parent};
 use crate::stream::{is_cancelled, read_retrying_unstable};
 
+fn is_canonical_member_name(name: &std::ffi::OsStr, manifest: &Manifest) -> bool {
+    name == std::ffi::OsStr::new("manifest.json")
+        || manifest
+            .chunks
+            .iter()
+            .any(|chunk| name == std::ffi::OsStr::new(&format!("part-{:04}.chk", chunk.index)))
+}
+
+fn matching_ascii_case_member_name(name: &std::ffi::OsStr, manifest: &Manifest) -> Option<String> {
+    let name_str = name.to_str()?;
+    if name_str.eq_ignore_ascii_case("manifest.json") {
+        return Some("manifest.json".to_string());
+    }
+    manifest.chunks.iter().find_map(|chunk| {
+        let member_name = format!("part-{:04}.chk", chunk.index);
+        name_str
+            .eq_ignore_ascii_case(&member_name)
+            .then_some(member_name)
+    })
+}
+
+#[cfg(not(windows))]
+fn is_same_dir_entry(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    if a.file_type().is_symlink() != b.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len()
+    }
+}
+
+#[cfg(windows)]
+fn contains_wildcard(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes()
+        .iter()
+        .any(|&b| b == b'*' || b == b'?')
+}
+
+#[cfg(windows)]
+mod win_lookup {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Path;
+
+    const MAX_PATH: usize = 260;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct Win32FindDataW {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        dw_reserved0: u32,
+        dw_reserved1: u32,
+        c_file_name: [u16; MAX_PATH],
+        c_alternate_file_name: [u16; 14],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FindFirstFileW(
+            lp_file_name: *const u16,
+            lp_find_file_data: *mut Win32FindDataW,
+        ) -> isize;
+        fn FindClose(h_find_file: isize) -> i32;
+    }
+
+    fn find_stored_entry_name_with<F, C>(
+        path: &Path,
+        find_first: F,
+        close: C,
+    ) -> std::io::Result<OsString>
+    where
+        F: FnOnce(*const u16, *mut Win32FindDataW) -> isize,
+        C: FnOnce(isize) -> i32,
+    {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains interior NUL byte",
+            ));
+        }
+        wide.push(0);
+
+        let mut data = std::mem::MaybeUninit::<Win32FindDataW>::zeroed();
+        let handle = find_first(wide.as_ptr(), data.as_mut_ptr());
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // SAFETY: `FindFirstFileW` succeeded (handle != INVALID_HANDLE_VALUE) and initialized `data`.
+        let data = unsafe { data.assume_init() };
+        let _ = close(handle);
+
+        let len = data
+            .c_file_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.c_file_name.len());
+        Ok(OsString::from_wide(&data.c_file_name[..len]))
+    }
+
+    pub(super) fn find_stored_entry_name(path: &Path) -> std::io::Result<OsString> {
+        find_stored_entry_name_with(
+            path,
+            // SAFETY: `p` is NUL-terminated UTF-16 and `d` points to writable `Win32FindDataW`.
+            |p, d| unsafe { FindFirstFileW(p, d) },
+            // SAFETY: `h` is a valid find handle returned by `FindFirstFileW`.
+            |h| unsafe { FindClose(h) },
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn find_close_called_once_on_valid_handle() {
+            let mut closed_handles = Vec::new();
+            let result = find_stored_entry_name_with(
+                Path::new("part-0000.chk"),
+                |_ptr, data_ptr| {
+                    let name: Vec<u16> = "part-0000.chk\0".encode_utf16().collect();
+                    // SAFETY: `data_ptr` points to zeroed `Win32FindDataW` in `find_stored_entry_name_with`.
+                    unsafe {
+                        (*data_ptr).c_file_name[..name.len()].copy_from_slice(&name);
+                    }
+                    42
+                },
+                |handle| {
+                    closed_handles.push(handle);
+                    1
+                },
+            )
+            .expect("valid handle should succeed");
+
+            assert_eq!(result, OsString::from("part-0000.chk"));
+            assert_eq!(closed_handles, vec![42]);
+        }
+
+        #[test]
+        fn find_close_not_called_on_invalid_handle() {
+            let mut close_calls = 0usize;
+            let result = find_stored_entry_name_with(
+                Path::new("missing.chk"),
+                |_ptr, _data_ptr| INVALID_HANDLE_VALUE,
+                |_handle| {
+                    close_calls += 1;
+                    1
+                },
+            );
+
+            assert!(result.is_err());
+            assert_eq!(close_calls, 0);
+        }
+
+        #[test]
+        fn interior_nul_rejected_without_lookup_or_close() {
+            let mut find_first_calls = 0usize;
+            let mut close_calls = 0usize;
+            let err = find_stored_entry_name_with(
+                Path::new("part\0-0000.chk"),
+                |_ptr, _data_ptr| {
+                    find_first_calls += 1;
+                    INVALID_HANDLE_VALUE
+                },
+                |_handle| {
+                    close_calls += 1;
+                    1
+                },
+            )
+            .expect_err("interior NUL byte must be rejected");
+
+            assert_eq!(find_first_calls, 0);
+            assert_eq!(close_calls, 0);
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), "path contains interior NUL byte");
+        }
+    }
+}
+
+fn bundle_member_overwrite_error(destination: &Path) -> ChunkerError {
+    ChunkerError::InvalidArgument(format!(
+        "Merge output would overwrite a bundle member: {}",
+        destination.display()
+    ))
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct DestinationLookupError {
+    destination: PathBuf,
+    source: std::io::Error,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for DestinationLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Merge output destination could not be checked: {}: {}",
+            self.destination.display(),
+            self.source
+        )
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for DestinationLookupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[cfg(windows)]
+fn wrap_destination_lookup_error(destination: &Path, err: std::io::Error) -> ChunkerError {
+    let kind = err.kind();
+    ChunkerError::Io(std::io::Error::new(
+        kind,
+        DestinationLookupError {
+            destination: destination.to_path_buf(),
+            source: err,
+        },
+    ))
+}
+
+/// Ensures `--force` cannot overwrite an entry inside the current bundle that
+/// corresponds to `manifest.json` or a listed canonical chunk `part-{idx:04}.chk`,
+/// including via alternate path spellings, linked parents, or directory aliases.
+#[cfg(windows)]
+fn ensure_not_bundle_member_with_lookup<L>(
+    bundle: &Path,
+    manifest: &Manifest,
+    destination: &Path,
+    mut lookup: L,
+) -> Result<(), ChunkerError>
+where
+    L: FnMut(&Path) -> std::io::Result<std::ffi::OsString>,
+{
+    let canonical_bundle = std::fs::canonicalize(bundle)?;
+    let canonical_parent = std::fs::canonicalize(safe_parent(destination))?;
+    if canonical_parent != canonical_bundle {
+        return Ok(());
+    }
+
+    let Some(dest_name) = destination.file_name() else {
+        return Ok(());
+    };
+    if contains_wildcard(dest_name) {
+        return Err(ChunkerError::InvalidArgument(format!(
+            "Merge output filename contains a wildcard: {}",
+            destination.display()
+        )));
+    }
+    if is_canonical_member_name(dest_name, manifest) {
+        return Err(bundle_member_overwrite_error(destination));
+    }
+
+    match lookup(destination) {
+        Ok(stored_name) => {
+            if is_canonical_member_name(&stored_name, manifest) {
+                return Err(bundle_member_overwrite_error(destination));
+            }
+            if let Some(canonical_name) = matching_ascii_case_member_name(&stored_name, manifest) {
+                let canonical_path = destination.with_file_name(&canonical_name);
+                match lookup(&canonical_path) {
+                    Ok(canonical_stored_name) if canonical_stored_name == stored_name => {
+                        return Err(bundle_member_overwrite_error(destination));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.raw_os_error() == Some(2) => {}
+                    Err(e) => return Err(wrap_destination_lookup_error(destination, e)),
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.raw_os_error() == Some(2) => Ok(()),
+        Err(e) => Err(wrap_destination_lookup_error(destination, e)),
+    }
+}
+
+/// Ensures `--force` cannot overwrite an entry inside the current bundle that
+/// corresponds to `manifest.json` or a listed canonical chunk `part-{idx:04}.chk`,
+/// including via alternate path spellings, linked parents, or directory aliases.
+fn ensure_not_bundle_member(
+    bundle: &Path,
+    manifest: &Manifest,
+    destination: &Path,
+) -> Result<(), ChunkerError> {
+    #[cfg(windows)]
+    {
+        ensure_not_bundle_member_with_lookup(
+            bundle,
+            manifest,
+            destination,
+            win_lookup::find_stored_entry_name,
+        )
+    }
+
+    #[cfg(not(windows))]
+    {
+        let canonical_bundle = std::fs::canonicalize(bundle)?;
+        let canonical_parent = std::fs::canonicalize(safe_parent(destination))?;
+        if canonical_parent != canonical_bundle {
+            return Ok(());
+        }
+
+        let Some(dest_name) = destination.file_name() else {
+            return Ok(());
+        };
+        if is_canonical_member_name(dest_name, manifest) {
+            return Err(bundle_member_overwrite_error(destination));
+        }
+
+        // Look up the target entry under the directory's own rules without following a final symlink.
+        let candidate = canonical_parent.join(dest_name);
+        let dest_meta = match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(ChunkerError::Io(e)),
+        };
+
+        let mut entry_names = Vec::new();
+        for entry in std::fs::read_dir(&canonical_parent)? {
+            entry_names.push(entry?.file_name());
+        }
+        let exact_dest_present = entry_names.iter().any(|name| name == dest_name);
+
+        let canonical_candidate_name =
+            if let Some(member_name) = matching_ascii_case_member_name(dest_name, manifest) {
+                Some(member_name)
+            } else if !exact_dest_present && !dest_meta.file_type().is_symlink() {
+                match std::fs::canonicalize(&candidate) {
+                    Ok(resolved) => resolved
+                        .file_name()
+                        .and_then(|n| matching_ascii_case_member_name(n, manifest)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(ChunkerError::Io(e)),
+                }
+            } else {
+                None
+            };
+
+        let Some(canonical_name) = canonical_candidate_name else {
+            return Ok(());
+        };
+
+        let canonical_os = std::ffi::OsStr::new(&canonical_name);
+        let exact_canonical_present = entry_names.iter().any(|name| name == canonical_os);
+
+        // When both distinct spellings exist in `read_dir`, `dest_name` selects its own
+        // separate directory entry (even if hard-linked to the member).
+        if exact_dest_present && exact_canonical_present {
+            return Ok(());
+        }
+
+        // Check without following a final symlink whether `canonical_name` resolves to the
+        // same directory entry as `dest_name`.
+        let canonical_path = canonical_parent.join(canonical_os);
+        match std::fs::symlink_metadata(&canonical_path) {
+            Ok(canon_meta) => {
+                if is_same_dir_entry(&dest_meta, &canon_meta) {
+                    return Err(bundle_member_overwrite_error(destination));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ChunkerError::Io(e)),
+        }
+
+        Ok(())
+    }
+}
+
+/// Checks with `symlink_metadata` that `destination` does not exist (including
+/// as a dangling symlink), propagating non-`NotFound` I/O errors unchanged.
+fn ensure_destination_absent(destination: &Path) -> Result<(), ChunkerError> {
+    match std::fs::symlink_metadata(destination) {
+        Ok(_) => Err(ChunkerError::DestinationAlreadyExists(
+            destination.to_path_buf(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ChunkerError::Io(e)),
+    }
+}
+
 /// Merges chunk files from a bundle directory back into the original file.
 ///
 /// If `output` is `None`, the original filename is placed beside the bundle directory.
@@ -25,6 +426,52 @@ pub fn merge_bundle<F>(
     on_progress: F,
 ) -> Result<PathBuf, ChunkerError>
 where
+    F: FnMut(ProgressEvent),
+{
+    merge_bundle_inner(
+        bundle,
+        output,
+        force,
+        cancel_token,
+        |manifest, dest| ensure_not_bundle_member(bundle, manifest, dest),
+        on_progress,
+    )
+}
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn merge_with_member_lookup_unstable<L, F>(
+    bundle: &Path,
+    output: Option<&Path>,
+    force: bool,
+    cancel_token: Option<&Arc<AtomicBool>>,
+    mut lookup: L,
+    on_progress: F,
+) -> Result<PathBuf, ChunkerError>
+where
+    L: FnMut(&Path) -> std::io::Result<std::ffi::OsString>,
+    F: FnMut(ProgressEvent),
+{
+    merge_bundle_inner(
+        bundle,
+        output,
+        force,
+        cancel_token,
+        |manifest, dest| ensure_not_bundle_member_with_lookup(bundle, manifest, dest, &mut lookup),
+        on_progress,
+    )
+}
+
+fn merge_bundle_inner<G, F>(
+    bundle: &Path,
+    output: Option<&Path>,
+    force: bool,
+    cancel_token: Option<&Arc<AtomicBool>>,
+    check_member: G,
+    on_progress: F,
+) -> Result<PathBuf, ChunkerError>
+where
+    G: FnOnce(&Manifest, &Path) -> Result<(), ChunkerError>,
     F: FnMut(ProgressEvent),
 {
     // 1. Cancellation check before filesystem I/O
@@ -90,9 +537,14 @@ where
         Err(e) => return Err(ChunkerError::Io(e)),
     }
 
+    // Refuse overwriting the current bundle's manifest or listed chunks under --force
+    if force {
+        check_member(&manifest, &destination)?;
+    }
+
     // Early destination existence check
-    if destination.exists() && !force {
-        return Err(ChunkerError::DestinationAlreadyExists(destination));
+    if !force {
+        ensure_destination_absent(&destination)?;
     }
 
     // 4. Free space check on parent directory
@@ -144,8 +596,8 @@ where
     }
 
     // 5. Without force, re-check whether destination exists before rename
-    if !force && destination.exists() {
-        return Err(ChunkerError::DestinationAlreadyExists(destination));
+    if !force {
+        ensure_destination_absent(&destination)?;
     }
 
     // Cancellation check immediately before rename

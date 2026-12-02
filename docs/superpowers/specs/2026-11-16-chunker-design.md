@@ -30,7 +30,7 @@ The architecture ensures that a Tauri desktop application can directly wrap the 
 * **Configurable Chunk Sizes:** Default 500 MiB; public split and CLI require at least 1 MiB. The final chunk may be smaller; manifest validation accepts any positive chunk size, and the test seam allows smaller sizes.
 * **Interrupted I/O Resilience:** All read loops automatically retry on `std::io::ErrorKind::Interrupted` without dropping data or failing prematurely.
 * **Robust Resumability with Checkpointed Master Hasher:**
-  * At split startup, deletes any pre-existing `manifest.json` and stale temporary files (`part-*.chk.tmp` and `manifest.json.tmp`).
+  * At split startup, deletes any pre-existing `manifest.json` and the stale temporary files defined in §4.5.
   * During resume pass, checks cancellation tokens and emits progress events.
   * Clones `master_hasher` and saves `stream_position` before each chunk candidate.
   * Streams chunk bytes from source file to feed `master_hasher` and verify against the existing `.chk` file.
@@ -38,7 +38,7 @@ The architecture ensures that a Tauri desktop application can directly wrap the 
   * `total_bytes_read` initializes to the exact sum of verified chunk sizes (`recorded_chunks.iter().map(|c| c.size_bytes).sum()`).
 * **Chunk Count Assertion:** Asserts `recorded_chunks.len() == total_chunks` prior to writing `manifest.json`.
 * **Disk Space Pre-Allocation (Post-Resume):** Disk space check runs *after* the resume pass, accurately subtracting verified existing chunk sizes from required bytes.
-* **Safe Scoped Cleanup:** Startup cleanup is strictly limited to `part-*.chk.tmp` and `manifest.json.tmp`. Resume cleanup deletes orphan `part-XXXX.chk` chunks with index `>= resume_chunk_index`.
+* **Safe Scoped Cleanup:** Startup cleanup removes `manifest.json.tmp` and exact chunk filenames with `.tmp` appended. Orphan cleanup removes exact chunk filenames whose index meets the cleanup threshold (§4.5).
 * **Atomic Writes & Safe Temporary File Naming:**
   * Temporary files are always named by appending `.tmp` to the target filename (e.g., `part-0000.chk.tmp`, `archive.tar.gz.tmp`). `with_extension` is strictly avoided to prevent stripping double extensions.
   * Chunks are atomically renamed to `.chk` only once fully written, hashed, and flushed via `sync_all()`.
@@ -400,45 +400,17 @@ pub fn check_free_space(
 
 ### 4.5 Scoped Cleanup Functions
 
-```rust
-pub fn clean_stale_tmp_files(bundle_dir: &Path) -> Result<(), ChunkerError> {
-    if let Ok(entries) = std::fs::read_dir(bundle_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    let is_stale_chunk = name.starts_with("part-") && name.ends_with(".chk.tmp");
-                    let is_stale_manifest = name == "manifest.json.tmp";
-                    if is_stale_chunk || is_stale_manifest {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
+A canonical chunk filename is exactly the spelling produced by
+`format!("part-{idx:04}.chk")` for its parsed `usize` index. The width is a
+minimum of four digits. Both `part-0009.chk` and `part-10000.chk` qualify.
 
-pub fn clean_orphan_chunks(bundle_dir: &Path, start_index: usize) -> Result<(), ChunkerError> {
-    if let Ok(entries) = std::fs::read_dir(bundle_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if let Some(rest) = name.strip_prefix("part-").and_then(|s| s.strip_suffix(".chk")) {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if idx >= start_index {
-                                let _ = std::fs::remove_file(&path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-```
+- `clean_stale_tmp_files` removes `manifest.json.tmp` and canonical chunk
+  filenames with one `.tmp` appended, at any index.
+- `clean_orphan_chunks(bundle_dir, start_index)` removes canonical chunk files
+  whose index is greater than or equal to `start_index`.
+- Both helpers preserve lookalikes such as `part-9.chk`, `part-00009.chk` and
+  `part-notes.chk.tmp`. If a selected file disappears before removal, cleanup
+  continues. Other removal errors propagate to the caller.
 
 ---
 

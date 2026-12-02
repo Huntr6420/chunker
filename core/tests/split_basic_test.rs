@@ -1522,3 +1522,48 @@ fn test_split_chunk_temp_is_directory() {
     assert!(!bundle_dir.join("part-0000.chk").exists());
     assert_eq!(progress_count, 0);
 }
+
+#[test]
+fn test_split_errors_when_regular_file_at_bundle_path() {
+    let temp = common::make_temp_dir();
+
+    // Scratch probe: on Windows, std::fs::create_dir_all on an existing regular file
+    // fails with AlreadyExists (OS error 183) before split reaches startup cleanup.
+    let scratch_file = temp.path().join("scratch_blocker.bin");
+    std::fs::write(&scratch_file, b"scratch").unwrap();
+    let scratch_err = std::fs::create_dir_all(&scratch_file)
+        .expect_err("create_dir_all over regular file must fail");
+
+    let bundle_path = temp.path().join("blocked.bin.chunks");
+    let blocker_bytes = b"existing regular file blocking bundle path".to_vec();
+    std::fs::write(&bundle_path, &blocker_bytes).unwrap();
+
+    let mut reader = Cursor::new(b"payload123".to_vec());
+    let mut progress_count = 0;
+    let res = split_with_reader_unstable(
+        &mut reader,
+        "blocked.bin",
+        10,
+        1024,
+        1024,
+        temp.path(),
+        None,
+        |_| progress_count += 1,
+    );
+
+    match res {
+        Err(ref err @ ChunkerError::Io(ref io_err)) => {
+            assert_eq!(io_err.kind(), scratch_err.kind());
+            assert_eq!(io_err.raw_os_error(), scratch_err.raw_os_error());
+            assert_eq!(err.to_string(), format!("I/O error: {scratch_err}"));
+        }
+        other => panic!(
+            "expected ChunkerError::Io({:?}), got {other:?}",
+            scratch_err.kind()
+        ),
+    }
+
+    assert!(bundle_path.is_file());
+    assert_eq!(read_file_content(&bundle_path), blocker_bytes);
+    assert_eq!(progress_count, 0);
+}

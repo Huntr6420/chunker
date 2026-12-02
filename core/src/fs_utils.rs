@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::ChunkerError;
 use crate::security::safe_parent;
@@ -42,52 +42,115 @@ fn handle_remove_result(res: std::io::Result<()>) -> Result<(), ChunkerError> {
     }
 }
 
-/// Cleans up stale temporary files left behind by interrupted operations.
+/// Parses a canonical chunk filename (`format!("part-{idx:04}.chk")`) and returns its index.
 ///
-/// Strictly scoped to delete only `part-*.chk.tmp` and `manifest.json.tmp`.
-pub fn clean_stale_tmp_files(bundle_dir: &Path) -> Result<(), ChunkerError> {
-    if let Ok(entries) = std::fs::read_dir(bundle_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    let is_stale_chunk = name.starts_with("part-") && name.ends_with(".chk.tmp");
-                    let is_stale_manifest = name == "manifest.json.tmp";
-                    if is_stale_chunk || is_stale_manifest {
-                        handle_remove_result(std::fs::remove_file(&path))?;
-                    }
-                }
-            }
+/// Four digits is the minimum zero-padded width; indexes above 9999 stay valid.
+fn parse_canonical_chunk_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("part-")?.strip_suffix(".chk")?;
+    let idx: usize = rest.parse().ok()?;
+    if name == format!("part-{idx:04}.chk") {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+fn clean_matching_entries_with_selector<I, P, M>(
+    entries: I,
+    mut should_clean: P,
+    mut inspect: M,
+) -> Result<(), ChunkerError>
+where
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+    P: FnMut(&str) -> bool,
+    M: FnMut(&Path) -> std::io::Result<bool>,
+{
+    for entry_res in entries {
+        let path = entry_res?;
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !should_clean(name) {
+            continue;
+        }
+        let is_file = match inspect(&path) {
+            Ok(is_file) => is_file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(ChunkerError::Io(e)),
+        };
+        if is_file {
+            handle_remove_result(std::fs::remove_file(&path))?;
         }
     }
     Ok(())
 }
 
+#[doc(hidden)]
+pub fn clean_stale_tmp_files_with_entries_unstable<I, M>(
+    entries: I,
+    inspect: M,
+) -> Result<(), ChunkerError>
+where
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+    M: FnMut(&Path) -> std::io::Result<bool>,
+{
+    clean_matching_entries_with_selector(
+        entries,
+        |name| {
+            let is_stale_chunk = name
+                .strip_suffix(".tmp")
+                .and_then(parse_canonical_chunk_index)
+                .is_some();
+            let is_stale_manifest = name == "manifest.json.tmp";
+            is_stale_chunk || is_stale_manifest
+        },
+        inspect,
+    )
+}
+
+#[doc(hidden)]
+pub fn clean_orphan_chunks_with_entries_unstable<I, M>(
+    entries: I,
+    start_index: usize,
+    inspect: M,
+) -> Result<(), ChunkerError>
+where
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+    M: FnMut(&Path) -> std::io::Result<bool>,
+{
+    clean_matching_entries_with_selector(
+        entries,
+        |name| parse_canonical_chunk_index(name).is_some_and(|idx| idx >= start_index),
+        inspect,
+    )
+}
+
+/// Cleans up stale temporary files left behind by interrupted operations.
+///
+/// Strictly scoped to delete only `<canonical chunk name>.tmp` (any index matching
+/// `format!("part-{idx:04}.chk.tmp")`, with four digits as minimum width and indexes
+/// above 9999 valid) and `manifest.json.tmp`. Propagates directory read, iteration,
+/// metadata, and removal I/O errors, tolerating only `NotFound` on a selected entry
+/// that disappears before metadata or removal.
+pub fn clean_stale_tmp_files(bundle_dir: &Path) -> Result<(), ChunkerError> {
+    let entries = std::fs::read_dir(bundle_dir)?.map(|res| res.map(|e| e.path()));
+    clean_stale_tmp_files_with_entries_unstable(entries, |path| {
+        std::fs::metadata(path).map(|m| m.is_file())
+    })
+}
+
 /// Cleans up orphan chunk files with index >= `start_index`.
 ///
-/// Strictly scoped to delete only files matching `part-XXXX.chk` where the parsed
-/// integer index is greater than or equal to `start_index`.
+/// Strictly scoped to delete only canonical chunk files matching
+/// `format!("part-{idx:04}.chk")` (with four digits as minimum width and indexes
+/// above 9999 valid) where `idx >= start_index`. Propagates directory read, iteration,
+/// metadata, and removal I/O errors, tolerating only `NotFound` on a selected entry
+/// that disappears before metadata or removal.
 pub fn clean_orphan_chunks(bundle_dir: &Path, start_index: usize) -> Result<(), ChunkerError> {
-    if let Ok(entries) = std::fs::read_dir(bundle_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if let Some(rest) = name
-                        .strip_prefix("part-")
-                        .and_then(|s| s.strip_suffix(".chk"))
-                    {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if idx >= start_index {
-                                handle_remove_result(std::fs::remove_file(&path))?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
+    let entries = std::fs::read_dir(bundle_dir)?.map(|res| res.map(|e| e.path()));
+    clean_orphan_chunks_with_entries_unstable(entries, start_index, |path| {
+        std::fs::metadata(path).map(|m| m.is_file())
+    })
 }
 
 #[cfg(test)]

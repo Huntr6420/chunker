@@ -6,8 +6,12 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 
 ## Last updated
 
-2026-11-23. Task 9 documentation is complete at `1ee6405`.
-Task 10 efficiency and stress validation is next.
+2026-12-02. Pre-Task 10 audit Steps 1, 2, 3 and 4A are complete at
+`81add65`, `eb5952c`, `38c24d4` and `b3e6409`. Step 4B review and verification
+are complete. The owner accepted retaining the unexercised fallback as a known
+limit. The owner committed Step 4B at `80ad2dd` and fast-forwarded local `main`.
+GitHub rejected the direct push because `main` requires a pull request with one
+approving review. Remote integration remains pending.
 
 ## Current state
 
@@ -42,11 +46,312 @@ Task 10 efficiency and stress validation is next.
 ## Decisions to remember
 
 - Session handoff ownership and update rules are recorded in `AGENTS.md`.
-- Antigravity builds one task per chat on branch `task-N` and never commits. Codex plans, reviews, and edits only docs. The owner runs the gate and commits code and docs separately, then merges with `--ff-only`.
+- On 2026-11-26 the owner approved Codex as primary planner through v1.0.
+  Codex maintains the roadmap, drafts each complete builder prompt, reviews
+  the code and evidence, and is the sole documentation editor. Claude provides
+  an optional second review. The owner approves behavior, each builder prompt,
+  each handoff, and releases. Antigravity implements the approved prompt.
+  The owner handles commits and fast-forward merges. Antigravity never commits.
+- For every new step or task, use the five-choice planning rule in
+  [AGENTS.md](../../AGENTS.md#drafting-prompts) before drafting the builder prompt.
+- Per the owner's later instruction, provide a Claude context or handoff only
+  when the owner explicitly requests one.
+- Future builder evidence logs must record every command, its stdout and
+  stderr, and its exit code immediately afterward. Preserve existing logs and
+  report each final log's SHA-256.
 - Follow "Test and mutation conventions" in `AGENTS.md` for prompt drafting,
   deterministic tests, mutation restoration, and the six report items.
 - Errors found before cancellation is observed take precedence. Once manifest save returns `Ok`, never return `Cancelled` (see plan Task 4b, inherited by Task 5).
 - Use PowerShell. Running PowerShell syntax in `cmd` can create junk files in the repository root.
+
+## Pre-Task 10 audit decisions (2026-11-25)
+
+- Step 1 aligned split cleanup and spec §4.5 on exact filenames. Orphan cleanup
+  may delete only the exact name produced by `format!("part-{index:04}.chk")`
+  for an index at or above the existing threshold. Stale-temp cleanup may
+  delete those exact chunk names with `.tmp` appended at any index, plus
+  `manifest.json.tmp`. Four digits is a minimum width. Preserve lookalikes.
+  Before the fix, Codex observed split deleting a scratch file named `part-9.chk`.
+  The two new regression tests failed before the fix. All four mutations failed
+  at the intended assertions and the restored source hashes matched. Codex
+  independently passed formatting, Clippy, the scan and all 201 Windows tests.
+- Step 2 makes split cleanup propagate directory-open and entry-iteration
+  errors. Both helpers select eligible filenames before inspecting metadata.
+  A missing bundle directory returns an error. If a selected entry disappears
+  during inspection or removal, cleanup continues. First-time split still
+  creates its bundle directory before cleanup.
+- Codex independently replayed all eight Step 2 mutations. Each exact test
+  failed at its intended assertion and the production hash matched after each
+  restore. The restored Windows gate passed formatting, Clippy, and all 208
+  workspace tests. The evidence logs are `step2.log` and `step2-replay.log`;
+  the replay includes the Cargo build output. Iteration and metadata failures
+  were exercised with injected errors.
+- Add the CLI chunk counter required by the plan. Display core index zero as
+  chunk one and keep the empty-file display free of a chunk number.
+- Step 3 uses no-follow metadata at both overwrite checks. Without force,
+  merge refuses an occupied destination even when it is a dangling file
+  symlink. In the Windows reproduction, forced merge replaced the link itself
+  and preserved the state of the target. Step 3 leaves forced merge unchanged.
+  Antigravity's final Windows gate passed formatting, Clippy and 211 tests.
+  Codex verified the log, source hashes, both mutation failures and the three
+  symlink test completion markers. A simulated Windows access-denied probe
+  failed visibly. Directory links, Linux/macOS, non-NotFound destination
+  inspection errors, natural capability skips and the check-to-rename race
+  remain unverified. The SHA-256-verified evidence copies are
+  `D:\backup\step3-repro.log`, `D:\backup\step3.log` and
+  `D:\backup\step3-followup.log`.
+- Step 4A blocks direct path matches only. With `--force`, merge refuses a
+  resolved output matching the current bundle's manifest or a listed chunk.
+  Without `--force`, an existing member deliberately keeps the old
+  `DestinationAlreadyExists` message. Its “Use --force to overwrite.” advice
+  is awkward for a member because forced merge also refuses it.
+  The recorded Windows gate passed formatting, Clippy and all 215 tests.
+  Linux and macOS remain untested. Evidence logs: `step4a.log` and
+  `step4a-followup.log`.
+- Step 4B remains open for hard links, symlinks, `..` components, letter-case
+  variants and short names.
+  On 2026-11-28 the owner approved protecting the directory entry that a
+  forced merge would replace. Follow the actual directory's name lookup
+  behavior. Preserve ordinary overwrites into a separate folder reached
+  through a symlink or junction. Both Windows controls passed on main at
+  `4a6dc94` with the bundle also behind a link. The output matched the source,
+  member hashes stayed unchanged and verify passed. Forced merges onto
+  aliased member entries were not exercised in that investigation.
+  For new Windows symlink tests only a capability probe returning OS error
+  1314 permits a skip. After a successful probe, fixture errors fail the
+  test. Windows junction tests must run. Require discriminating mutation
+  evidence for alias tests and identify any filesystem-dependent gaps.
+- Step 4B remains open. Both ASCII-case symlink controls passed. The Windows
+  release reproduction then showed forced merge through the listed chunk's
+  8.3 name returning success and replacing the listed link. Verification
+  failed with OS error 2. Replacing the unlisted link through its 8.3 name
+  left verification passing. The target bytes survived both runs.
+- A scratch-only Rust probe using `FindFirstFileW` and `FindClose` returned
+  the stored name of each link for its short name, and the stored spelling
+  for the listed link's long and uppercase names. The missing leaf returned
+  `NotFound` (OS error 2). Both links and the target hash were preserved.
+  On 2026-11-28 the owner approved production `unsafe` specifically for the
+  Step 4B Windows-only helper that uses `FindFirstFileW` to read the stored
+  directory entry name and `FindClose` to release the search handle.
+  The owner separately approved keeping the existing test-only `unsafe` block
+  in `find_close_called_once_on_valid_handle`. It writes a fake search result
+  so the unit test can verify that the valid handle is closed exactly once.
+  The builder prompt requires separate owner approval before handoff.
+- The owner approved combining five choices in the Step 4B draft: reject
+  wildcards in the final filename only; compare trailing-dot and trailing-space
+  lookup with rename before implementation; cover short names of regular
+  members and both symlink controls; test lookup errors and search-handle
+  cleanup; prove refusal order, cleanup and each reachable new guard by
+  mutation. The owner split the work into two rounds. Round A compares suffix
+  lookup and rename on scratch regular-file and listed/unlisted symlink fixtures,
+  then stops for review regardless of the result. Round B gets a separate
+  guard prompt after review of Round A.
+- On 2026-11-30 the owner approved five Round B follow-up items before
+  commit: restore literal wildcard output names on non-Windows, test lookup
+  error routing through the production guard, mutate each Windows wildcard
+  character check independently, complete handle-close and interior-NUL
+  evidence, and run the restored gate with unavailable platforms identified.
+  The reviewed Windows Round B gate reported 243 passes; the distinct-case
+  fixture was unavailable. Reuse the existing Round A evidence.
+- The follow-up Windows gate reported 245 passes. All six targeted follow-up
+  mutations failed as intended and their restores matched. The non-Windows
+  wildcard control was unexecuted and the distinct-case fixture was unavailable.
+- Codex confirmed that a bundle with the stored spelling `Part-0000.chk`
+  verifies on the reviewed Windows filesystem. The owner approved tests for
+  mixed-case stored chunk and manifest names, directory-aware member lookup,
+  preservation of the distinct-entry control, targeted mutation evidence,
+  and the restored gate. The reviewed implementation refuses mixed-case stored
+  chunk and manifest destinations. The saved mixed-case gate reported 248
+  Windows passes; MC1-MC3 each failed the intended exact test with matching
+  restore hashes. The original pre-fix failures were builder-reported but are
+  missing from the saved log and have not been reconstructed.
+- The test-only mixed-case follow-up closes both remaining test gaps. Tests
+  exercise different stored names and NotFound on the canonical-name probe,
+  with exact lookup paths, harmless output destinations and bundle preservation.
+  The real mixed-case fixtures probe case behavior inside the bundle before
+  renaming members; only the expected NotFound permits reporting unavailable.
+  Codex inspected source and verified source/log hashes and saved results.
+  MG1 and MG2 each ran one test and failed as intended, with matching restores
+  and separate build directories. The saved Windows gate reports 250 passes,
+  formatting and Clippy success, and a clean scoped scan. Codex did not rerun
+  this gate. The distinct-case control was unavailable; Linux/macOS remain
+  unexecuted. Opening log sections omit some command text and individual exit
+  codes; mutation commands and final gate results are identified.
+- Step 4B remains open. The scratch long-path investigation recorded 76 cases:
+  44 helper successes and 32 failures, all raw Windows error 3. In all 32
+  failures, the guard allowed merge and bundle verification changed from
+  passing to failing. Codex inspected the harness, unchanged guard diff and
+  SHA-256-verified log without rerunning it. The exact universal boundary is
+  unproven: short-relative length counts retained `.` components. The log
+  omitted some commands/exit codes, full hashes, directory output and exact
+  verification errors. The harness deleted a fixed Temp folder before and
+  after use; whether it deleted only files it created remains unverified.
+  On 2026-12-01 the owner approved all five revised scratch-investigation choices:
+  unchanged guard logic with scratch-only logging; resolved lengths below 248,
+  248-259 and 260 or greater, absolute/relative and short-relative inputs;
+  case/dot/space/8.3 spellings and read-only LongPathsEnabled recording; fresh
+  disposable fixtures per case and completion of all cases before review;
+  complete external command/output/exit-code logs with SHA-256. The scratch
+  investigation is complete, with the limitations above.
+- On 2026-12-01 the owner approved all five revised fail-closed fix choices:
+  only raw error 2 permits absence in either Windows guard lookup; all other
+  errors become contextual Io with the original ErrorKind and underlying
+  cause preserved. No path rewriting, new unsafe/dependency or non-Windows
+  behavior change. Cover real absolute/relative/short-relative long paths,
+  short absent success, error-3 long absent refusal inside the bundle, long
+  outside output success, and verbatim member refusal versus distinct suffixed
+  entry success. Record real pre-fix outcomes; mutate both lookups separately,
+  with real tests where reachable and injection-only coverage identified.
+  Require the full gate, complete logs and unique preserved scratch folders.
+- The builder implemented the Windows rule at both lookups. Codex reviewed
+  the source and preserved fixtures, reran nine focused tests, and checked
+  formatting, whitespace and the scoped scan. The builder's saved Windows
+  gate reports 261 passes, including an unavailable distinct-case control;
+  Linux/macOS execution remains unverified. Five targeted mutation runs
+  failed as intended with matching restores. Error-3 mutation coverage for
+  the second lookup is injection-only. The pre-fix relative run stopped at
+  its first case; it did not reach the final short-relative fixture. The log
+  omits some helper commands, exit codes and full fixture hashes.
+- Verified v1 limit: a forced merge to a genuinely unused ordinary long name
+  inside the bundle was refused on the reviewed Windows host when lookup
+  returned raw error 3. Raw error 2 is the approved absence result.
+- Commit held for three test corrections: demonstrate the short-relative
+  temp-file check can see a known file at the actual destination; establish
+  the real lookup code independently for the absent-output control; build
+  expected error text from fixture inputs, including the known synthetic
+  message for a no-code error. Keep the reviewed `merge.rs` SHA-256 at
+  `F0C291B1F1C42EB49988AF1CB1B830C5242DABBCD67E29544F61EC7C03EAAA19`.
+  The follow-up builder prompt requires owner approval before execution.
+- The review follow-up verified all eight relative temp-file marker readbacks,
+  the real long-absent error-3 refusal, and the independent error-message
+  assertion with a targeted scratch mutation. The owner approved removal of
+  the duplicate `unsafe` Win32 wrapper from the integration tests. Codex
+  verified that the cleanup removed only the duplicate probe and its dependent
+  test, preserved both as scratch evidence, and kept the injected error-code
+  tests. The production hash and five approved `unsafe` sites matched. A
+  fresh Windows gate reported 260 passes with the distinct-case control
+  unavailable. Both junction tests passed.
+- On 2026-12-01 commit was held for a separate non-Windows finding. Source review found that
+  an exact stored mixed-case name can be accepted before checking whether the
+  canonical member name selects that same directory entry. macOS reproduction
+  was pending. The owner approved covering exact stored and alternate spellings
+  for regular-file and symlink chunks and manifests, preserving distinct case
+  entries and separate hard-link names, and keeping the Windows code and all
+  approved `unsafe` sites as reviewed. Require real Linux build, Clippy and
+  test results and real macOS before-and-after results on case-insensitive
+  storage. Identify injection-only coverage separately. A limited early CI run
+  is an option if either host is unavailable. The owner controls that run and
+  approves the builder prompt separately.
+- The dedicated relative-path child test passed alone. In the builder's
+  targeted M3 replay, reverting to raw path comparison made the child accept
+  the listed chunk destination; the exact test failed with exit 101.
+  The restored scratch source and test hashes matched the working-tree files.
+  The recorded Windows gate passed formatting, Clippy and workspace tests
+  (231 reported passed). The distinct-case control reported its fixture
+  unavailable on this filesystem. These results predate the short-name fix.
+- Evidence under the user's local Temp directory, verified by SHA-256:
+  - `step4b_fail_closed_ea114ef7fd494a96af2f4d5191f6f9dc/step4b-fail-closed.log` — `97DE7837C13EB25A9CC13B1230603BF8A89C652C51E60AB0182D69A2B0E911E9`
+  - `step4b_long_paths_67aafb65fda844859ada90ae893accb0/step4b-long-paths.log` — `0B49973DAA1414A48C15A2776BC1D89BDE563764E5F7DF3D60B3D00E4B9DB559`
+  - `step4b-mixed-case.log` — `25EF11EC973C6219C3234262D51440FBD75536E0360A0EA797BA789CD15BC0AA`
+  - `step4b-mixed-case-gaps.log` — `AEFE4EEDDD1B04A11A5CF632B098E859DD3E5ABB3C9402D23CE0BA902AF66D3B`
+  - `step4b-identity-and-relative.log` — `1A8E932751DC350362BEEA3360614EE19C44FC9B857768785271654ABD655070`
+  - `step4b_severity_b867ea2bae7149fcad43398c9bd7d5ea/step4b-severity.log` — `EE9A24C7691D2DF26D4D35A2DBAE58A042674C8D372B7D3632E3502284EC6CF2`
+  - `step4b_spike_183ea84b75fc413ca478859debb059ed/step4b-spike.log` — `7DAE8EB3B2C0474C98A4226E1627B486B5DC519AC0791BB4EF8019771144C4D1`
+- The default-output bug is separate from Step 4B. On Windows, with the original
+  moved aside, `merge .` from the bundle restored inside it, and `merge ..`
+  from its child restored inside the child. Both returned 0. Both should
+  restore beside the bundle.
+- For v1, document memory use for huge manifests and the absence of an explicit
+  manifest-size cap. The approved scope for this item is documentation only.
+
+## Step 4B cross-platform evidence (2026-12-02)
+
+- Reviewed temporary CI commit `52a0944628932f2de56a0b6a07e4a6ae5f64d920`,
+  parent `5e057f7e4a12bffeac2e727b238447d4ed226d6e`, tree
+  `336895ee0b31ce7638829519286275ce716bc246`, in
+  [run 46526040021](https://github.com/Huntr6420/chunker/actions/runs/46526040021).
+  Both jobs passed. Codex matched the downloaded ZIPs to GitHub's artifact
+  digests and replayed the reviewed checker against both with exit 0.
+- Linux and fixed-snapshot macOS each passed formatting, workspace build,
+  test compilation, Clippy and workspace tests with `--no-fail-fast`.
+  Cargo and capture exits were all 0. Each workspace reported 240 passes;
+  those counts include filesystem-dependent early returns described below.
+- Both exact directory-symlink tests on each Unix host ran one test, reported
+  one pass and their exact completion marker, and had no skip diagnostic.
+  This closes the earlier setup failure caused by removing a Unix directory
+  symlink with `remove_dir`. Both Windows exact tests also completed in the
+  reviewed preparation log. The local and CI test helpers have the same fix.
+- All eight macOS spelling cases ran individually before and after the fix,
+  with case-insensitivity confirmed in every fixture and no skips. Six
+  before-fix runs reproduced the unwanted overwrite; the two alternate-spelling
+  symlink controls refused it. All eight fixed-snapshot cases refused it.
+  Linux's distinct-case/hard-link and literal-wildcard controls passed.
+- Unrelated workspace skips were visible: Linux had eleven case-insensitive
+  checks return early on its case-sensitive filesystem; macOS had two
+  case-sensitive controls return early. The Windows distinct-case fixture
+  was unavailable in the reviewed Windows gates. A skip is not execution
+  evidence for the corresponding guard.
+- Windows evidence includes the reviewed full gates and the preparation gate
+  after the Unix helper fix. The fail-closed long-path limit still applies:
+  Windows permits absence only for raw error 2. A genuinely unused ordinary
+  long name inside the bundle was refused when lookup returned raw error 3.
+  Error-3 mutation coverage at the second lookup remains injection-only.
+- On 2026-12-02 Codex ran `cargo fmt` and
+  `cargo clippy --workspace --all-targets -- -D warnings`, both exit 0.
+  The sandboxed workspace test stopped at two junction-fixture setup failures
+  (`mklink /J` access denied). The approved unsandboxed `cargo test --workspace`
+  rerun passed, exit 0, with 260 reported passes including the unavailable
+  distinct-case fixture. Both junction tests printed their completion markers.
+  Full output is in local Temp file
+  `step4b-final-windows-2727d4064f2c440384f12548b90581fb.log`, SHA-256
+  `3744754174DB935200ED5573B7DFA71F7643BB2B9408F59252FF42C4209986C7`.
+- The local production blob equals CI's fixed source exactly:
+  `bc1011e9812b7634b521a44034d2116f9c93dfc7`. The local branch has no CI files.
+  The CI test copy adds mandatory per-fixture case probes and replaces two
+  grouped tests with eight independent cases, helper functions and completion
+  markers. Fixture names and seeds differ as part of that reviewed isolation.
+- The non-Windows `canonicalize` fallback remains unexercised. On 2026-12-02
+  the owner explicitly accepted keeping it with that runtime coverage gap
+  documented as a known limit in this file and README. Both reviewers supported
+  that decision. A realistic
+  example is a regular `output.bin` inside the bundle addressed as `OUTPUT.BIN`
+  on case-insensitive APFS: lookup succeeds, the exact spelling is absent from
+  the listing, and neither spelling is a canonical member name. The branch
+  runs and should allow the unrelated destination. Unicode normalization
+  variants of an unrelated filename can also satisfy these conditions on APFS.
+  This is source-based reasoning, not a runtime reproduction or
+  evidence that the fallback protects an additional canonical bundle member.
+  [Apple APFS filename rules](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html)
+- The earlier scratch long-path harness used a fixed Temp folder. Whether
+  its cleanup removed only files created by that harness remains unverified.
+  The old CI launcher also created scratch commit `07211d7` against the
+  owner-only commit rule; its log stopped before push. The owner subsequently
+  created and pushed the reviewed `52a0944` tree.
+- Raw archives are preserved in Downloads. Linux `step4b-linux-logs(1).zip`
+  SHA-256 is `CDC4AE30F34406B02224884A7E66F25CA6DA47FEF1204BE05B5CACEF07CDDD1B`.
+  macOS `step4b-macos-logs(1).zip` SHA-256 is
+  `D18F77D807A32F8B5021B88A3430510CB229146DFB75168A431F4BF8B59F2F31`.
+- The owner committed Step 4B at `80ad2dda01c609677079d10da866e0b42ac5e131`
+  and fast-forwarded local `main` to it. The final Windows gate passed and the
+  owner accepted the fallback limitation. Live GitHub `main` remains at
+  `102cca5`, ten commits behind local `main`. The direct push was rejected.
+  Repository ruleset `28055331` requires a pull request and one approving
+  review for `main`; the earlier direct-push instructions omitted this check.
+  The owner must choose the PR integration route before remote integration.
+  Keep the temporary CI branch until integration and evidence references are
+  checked; it can then be deleted separately. The default-output bug is the
+  next task, with five choices before its builder prompt.
+
+## Post-core product direction (2026-11-26)
+
+- The owner wants an online storage pipeline after the local core is reliable.
+  Users choose where to store a bundle. Examples discussed include multiple
+  Google Drive accounts and services such as Bunkr or Pixeldrain. Provider
+  support, implementation order, and the release milestone are still open.
+- The pipeline should upload chunks, maintain a record of where they are
+  stored, retrieve them later, and use the core to verify and merge the file.
+  The future design must address interrupted transfers, missing or corrupt
+  remote chunks, and what the user can recover if a storage location is lost.
 
 ## Task 7 approved decisions
 
@@ -224,7 +529,6 @@ Task 10 efficiency and stress validation is next.
 
 ## Open items
 
-- `clean_orphan_chunks` accepts names like `part-1.chk`. Consider enforcing canonical names while preserving indexes above 9999.
 - Consider using `rfind` in `extract_filename`.
 - The chunk name format `part-{:04}.chk` appears in several places. Consider
   using a shared helper later.
@@ -240,5 +544,5 @@ Task 10 efficiency and stress validation is next.
 
 ## Facts I could not verify
 
-- Linux and macOS test results remain unverified.
+- The non-Windows `canonicalize` fallback remains unexercised; see the Step 4B evidence above.
 - Decisions present only in chat cannot be verified from the repository.

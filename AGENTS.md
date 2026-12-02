@@ -92,6 +92,13 @@ and small chunk sizes; never require huge files.
 ## Test and mutation conventions
 
 ### Drafting prompts
+- Before drafting a builder prompt for each new step or task, Codex gives the
+  owner five choices in plain language. Consider what to add, keep, simplify,
+  remove as redundant, or defer. These are prompts for judgment, not quotas
+  for new features. Ground each choice in the current task, explain its effect
+  with a concrete example where helpful, and identify what Codex recommends
+  and why. Flag choices that can be combined. Keep existing requirements unless
+  the owner changes them. Only approved changes go into the builder prompt.
 - State the operation order wherever it affects results: entry check, open,
   metadata check, read, integrity checks, final check. Why: order decides which
   error or cancellation wins.
@@ -149,6 +156,12 @@ and small chunk sizes; never require huge files.
   and confirm exactly one test ran.
 
 ### Reporting
+- Whenever the owner shares an Antigravity report, Codex reviews it and includes
+  a short, standalone "For Claude" block the owner can paste directly. Include
+  the task, what changed, what the builder reported, what Codex verified, the
+  verdict, and the next decision. When drafting the next prompt, give Claude
+  enough context to agree or challenge a specific assumption without needing
+  the full builder report again. The owner decides whether to send either.
 - Scan the in-scope Rust files with `rg -n -- 'MUTATION|with_extension|println!|fs::read\('`.
   Exit 1 means clean. Keep these strings out of panic messages, test names and
   comments.
