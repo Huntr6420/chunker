@@ -5,24 +5,34 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 # Chunker status
 
 
-## Current task and next three actions
+## Current task and handoff
 
-**Current task:** Task 11 planning (CI and final review). Task 10 is complete at `c72850a`.
+**Current task:** Task 11 (CI and final review) is complete. [PR #2](https://github.com/Huntr6420/chunker/pull/2) merged the
+validated workflow into GitHub `main` at `0863a17`. The first [main CI run](https://github.com/Huntr6420/chunker/actions/runs/46970330777)
+passed on Windows, Ubuntu, and macOS. Task 10 is complete at `c72850a`.
 Check `git status --short --branch` and `git log -5 --oneline` for live checkout state.
 
-1. Read [Task 11](plans/2026-11-16-chunker-implementation.md#task-11-ci-and-final-review) and inventory existing CI
-   workflows and the recorded coverage gaps.
-2. Present five choices for CI and final-review scope. Obtain the owner’s scope decision.
-3. Draft the Antigravity prompt after scope approval. Release it only after the owner approves the prompt.
+See the [Task 11 evidence](EVIDENCE.md#task-11-ci-and-final-review-2026-12-03) for the validation, PR, and post-merge checks.
+
+Approved scope adds a push trigger for `main` and `codex/task-11-ci`, plus a pull request trigger targeting `main`.
+Use the pinned Cargo gate on Windows and Linux and on macOS where available. Keep the 10 GiB test opt-in and leave
+benchmarks and `.gitattributes` outside Task 11. Check the Windows junction and Unix `link/..` cases on the new commit,
+record capability skips, and bring any fixes from the final review back for owner approval. Codex checks fixture markers
+in the hosted logs by eye. The builder scan covers both crates' source and test directories. The workflow uses
+`actions/checkout@v6` as its sole action and declares `contents: read` at the workflow level.
 
 ## Current state and verification
 
 - Tasks 1–10 and the Pre-Task 10 audit are closed. This includes Step 4B and the default merge-output fix
   (`0b3a249`), plus the manifest-memory documentation (`5a60609`). GitHub main accepted the merge fix
   by direct fast-forward after the owner disabled the PR requirement for that push (`0ecc990`).
-- The latest Windows formatting, Clippy and workspace gate passed with 278 reported tests, including one
+- The latest local Windows formatting, Clippy and workspace gate passed with 278 reported tests, including one
   case-sensitive control that returned early. All three junction fixtures completed. The 10 GiB stress test
-  is ignored by default and passed in the saved opt-in run. Current Linux/macOS workspace coverage is pending.
+  is ignored by default and passed in the saved opt-in run.
+- [First Task 11 CI run](https://github.com/Huntr6420/chunker/actions/runs/46967084853) was triggered by a push to
+  `codex/task-11-ci` at `fdc96d1`. GitHub reports successful Rust setup, formatting, Clippy and workspace tests on Windows,
+  Ubuntu and macOS. Codex verified all three Windows junction tests and the Unix `link/..` test on Ubuntu and macOS in
+  the hosted logs. Cargo includes capability skips in its pass counts. [Counts and skip reasons](EVIDENCE.md#task-11-ci-and-final-review-2026-12-03)
 - [Task 10 evidence](EVIDENCE.md#task-10-efficiency-and-stress-validation-2026-12-03) records the 10 GiB byte comparison,
   all 45 Windows CLI measurements, their limits, and the harness proof. At fixed 4 GiB, peak process memory was
   about 0.66–0.80 MiB higher at 4,096 chunks than at nine. The runs did not isolate manifest allocation. Resume
@@ -75,7 +85,7 @@ Check `git status --short --branch` and `git log -5 --oneline` for live checkout
   bundle-path replacement during resolution remain limits. [Default-output evidence](EVIDENCE.md#default-output-correction-planning-2026-12-02)
 - `load_manifest` treats any existing file as a manifest. When verifying a nonempty bundle, pass its directory
   because `verify_bundle` joins chunk names onto the original argument.
-- Task 11 carries current Linux/macOS workspace coverage, watcher-thread timing, interactive terminal rendering,
+- Open coverage includes watcher-thread timing, interactive terminal rendering,
   real signal delivery and handler-install failure, closed stdout and bundle preservation after stdout failure.
   Other open coverage includes the three surplus-counter overflow paths, zero-byte free-space, and Windows verify
   symlinks. Details and narrower historical gaps are in the [archive](EVIDENCE.md).
