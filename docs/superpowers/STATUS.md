@@ -9,7 +9,9 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 2026-12-02. Pre-Task 10 audit Steps 1, 2, 3 and 4A are complete at
 `81add65`, `eb5952c`, `38c24d4` and `b3e6409`. Step 4B review and verification
 are complete. The owner accepted retaining the unexercised fallback as a known
-limit. The owner's local task commit, fast-forward integration and push are pending.
+limit. The owner committed Step 4B at `80ad2dd` and fast-forwarded local `main`.
+GitHub rejected the direct push because `main` requires a pull request with one
+approving review. Remote integration remains pending.
 
 ## Current state
 
@@ -329,13 +331,16 @@ limit. The owner's local task commit, fast-forward integration and push are pend
   SHA-256 is `CDC4AE30F34406B02224884A7E66F25CA6DA47FEF1204BE05B5CACEF07CDDD1B`.
   macOS `step4b-macos-logs(1).zip` SHA-256 is
   `D18F77D807A32F8B5021B88A3430510CB229146DFB75168A431F4BF8B59F2F31`.
-- Step 4B is ready for the owner's task commit. The final Windows gate passed
-  and the owner accepted the fallback limitation. Local `main` and `step-4b`
-  are at `4a6dc94`; live `origin/main` is at `102cca5` and is their ancestor.
-  The owner will commit on `step-4b`, integrate with `merge --ff-only`, and push
-  `main`. Keep the temporary CI branch until the push and evidence references
-  are checked; it can then be deleted separately. The default-output bug is
-  the next task, with five choices before its builder prompt.
+- The owner committed Step 4B at `80ad2dda01c609677079d10da866e0b42ac5e131`
+  and fast-forwarded local `main` to it. The final Windows gate passed and the
+  owner accepted the fallback limitation. Live GitHub `main` remains at
+  `102cca5`, ten commits behind local `main`. The direct push was rejected.
+  Repository ruleset `28055331` requires a pull request and one approving
+  review for `main`; the earlier direct-push instructions omitted this check.
+  The owner must choose the PR integration route before remote integration.
+  Keep the temporary CI branch until integration and evidence references are
+  checked; it can then be deleted separately. The default-output bug is the
+  next task, with five choices before its builder prompt.
 
 ## Post-core product direction (2026-11-26)
 
