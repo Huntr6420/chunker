@@ -13,6 +13,7 @@ use chunker_core::merge::{merge_bundle, merge_with_opener_unstable};
 use chunker_core::progress::OperationKind;
 use chunker_core::security::make_tmp_path;
 use chunker_core::split::split_file;
+use chunker_core::verify::verify_bundle;
 
 use common::BoundedReader;
 
@@ -1888,4 +1889,2421 @@ fn test_wrapper_no_force_refuses_bundle_members() {
             ErrorKind::NotFound
         );
     }
+}
+
+fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+}
+
+fn is_windows_symlink_privilege_limit(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(1314)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn probe_symlink_kind_1314(
+    dir: &Path,
+    test_name: &str,
+    make_link: fn(&Path, &Path) -> std::io::Result<()>,
+    is_dir_probe: bool,
+) -> bool {
+    let probe_target = dir.join("probe-symlink-target");
+    let probe_link = dir.join("probe-symlink-link");
+    if is_dir_probe {
+        std::fs::create_dir_all(&probe_target).unwrap();
+    } else {
+        std::fs::write(&probe_target, b"probe").unwrap();
+    }
+    let result = match make_link(&probe_target, &probe_link) {
+        Ok(()) => {
+            if cfg!(windows) && is_dir_probe {
+                std::fs::remove_dir(&probe_link).expect("probe dir symlink cleanup must succeed");
+            } else {
+                std::fs::remove_file(&probe_link).expect("probe file symlink cleanup must succeed");
+            }
+            true
+        }
+        Err(err) if is_windows_symlink_privilege_limit(&err) => {
+            write_stderr_marker(&format!("{test_name}: skipped ({err})"));
+            false
+        }
+        Err(err) => panic!("{test_name}: unexpected symlink probe failure: {err}"),
+    };
+    if is_dir_probe {
+        std::fs::remove_dir(&probe_target).unwrap();
+    } else {
+        std::fs::remove_file(&probe_target).unwrap();
+    }
+    result
+}
+
+#[cfg(windows)]
+fn create_dir_junction(target: &Path, link: &Path) {
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("failed to execute cmd mklink /J");
+    assert!(
+        out.status.success(),
+        "mklink /J failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn snapshot_bundle_members(bundle: &Path, chunk_count: usize) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut entries = Vec::with_capacity(1 + chunk_count);
+    let manifest_path = bundle.join("manifest.json");
+    entries.push((manifest_path.clone(), read_fixture(&manifest_path)));
+    for idx in 0..chunk_count {
+        let chunk_path = bundle.join(format!("part-{:04}.chk", idx));
+        entries.push((chunk_path.clone(), read_fixture(&chunk_path)));
+    }
+    entries
+}
+
+fn assert_snapshot_unchanged(snapshot: &[(PathBuf, Vec<u8>)]) {
+    for (path, expected_bytes) in snapshot {
+        assert_eq!(&read_fixture(path), expected_bytes);
+    }
+}
+
+fn assert_forced_member_refused(
+    res: Result<PathBuf, ChunkerError>,
+    expected_dest: &Path,
+    events: usize,
+    snapshot: &[(PathBuf, Vec<u8>)],
+) {
+    assert_bundle_member_refusal(res, expected_dest);
+    assert_eq!(events, 0);
+    assert_snapshot_unchanged(snapshot);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(expected_dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+}
+
+fn assert_forced_merge_allowed(
+    bundle_to_verify: &Path,
+    res: Result<PathBuf, ChunkerError>,
+    expected_dest: &Path,
+    expected_data: &[u8],
+    snapshot: &[(PathBuf, Vec<u8>)],
+) {
+    let returned = res.expect("allowed forced merge must succeed");
+    assert_eq!(returned, expected_dest);
+    let meta = std::fs::symlink_metadata(expected_dest).unwrap();
+    assert!(meta.is_file());
+    assert!(!meta.file_type().is_symlink());
+    assert_eq!(read_fixture(expected_dest), expected_data);
+    assert_snapshot_unchanged(snapshot);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(expected_dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    verify_bundle(bundle_to_verify, None, |_| {}).unwrap();
+}
+
+fn directory_has_exact_entry_name(dir: &Path, target_name: &str) -> bool {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_os_string() == target_name {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn test_wrapper_forced_merge_refuses_relative_or_canonical_spelling() {
+    let temp = common::make_temp_dir();
+
+    // Listed chunk via alternate bundle spelling (canonical verbatim path vs standard path)
+    let chunk_data = common::seeded_bytes(601, 1024 * 1024 + 64);
+    let chunk_bundle = create_bundle_on_disk(temp.path(), "alt.bin", &chunk_data, 1024 * 1024);
+    let chunk_snap = snapshot_bundle_members(&chunk_bundle, 2);
+    let chunk0_path = chunk_bundle.join("part-0000.chk");
+    let canonical_chunk_bundle = std::fs::canonicalize(&chunk_bundle).unwrap();
+    let mut events = 0usize;
+    let res = merge_bundle(
+        &canonical_chunk_bundle,
+        Some(&chunk0_path),
+        true,
+        None,
+        |_| {
+            events += 1;
+            assert!(events <= 16, "progress callback call limit exceeded");
+        },
+    );
+    assert_forced_member_refused(res, &chunk0_path, events, &chunk_snap);
+
+    // Manifest via alternate destination spelling
+    let manifest_data = b"alt manifest payload";
+    let manifest_bundle =
+        create_bundle_on_disk(temp.path(), "manifest.json", manifest_data, 1024 * 1024);
+    let manifest_snap = snapshot_bundle_members(&manifest_bundle, 1);
+    let canonical_manifest = std::fs::canonicalize(manifest_bundle.join("manifest.json")).unwrap();
+    let mut m_events = 0usize;
+    let m_res = merge_bundle(
+        &manifest_bundle,
+        Some(&canonical_manifest),
+        true,
+        None,
+        |_| {
+            m_events += 1;
+            assert!(m_events <= 16, "progress callback call limit exceeded");
+        },
+    );
+    assert_forced_member_refused(m_res, &canonical_manifest, m_events, &manifest_snap);
+}
+
+#[test]
+fn test_wrapper_forced_merge_refuses_relative_path_via_child_process() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_refuses_relative_path_via_child_process";
+
+    if std::env::var_os("CHUNKER_REL_CHILD").is_some() {
+        let rel_cwd = std::env::current_dir().unwrap();
+        let rel_chunk_data = common::seeded_bytes(6010, 1024 * 1024 + 64);
+        let abs_chunk_bundle =
+            create_bundle_on_disk(&rel_cwd, "rel_child.bin", &rel_chunk_data, 1024 * 1024);
+        let rel_chunk_snap = snapshot_bundle_members(&abs_chunk_bundle, 2);
+        let rel_chunk_bundle = PathBuf::from("rel_child.bin.chunks");
+        let rel_chunk0 = rel_chunk_bundle.join("part-0000.chk");
+        let abs_chunk0 = abs_chunk_bundle.join("part-0000.chk");
+        assert!(rel_chunk_bundle.is_relative());
+        assert!(rel_chunk0.is_relative());
+
+        for (b, d) in [
+            (rel_chunk_bundle.as_path(), abs_chunk0.as_path()),
+            (abs_chunk_bundle.as_path(), rel_chunk0.as_path()),
+            (rel_chunk_bundle.as_path(), rel_chunk0.as_path()),
+        ] {
+            let mut r_events = 0usize;
+            let r_res = merge_bundle(b, Some(d), true, None, |_| {
+                r_events += 1;
+                assert!(r_events <= 16, "progress callback call limit exceeded");
+            });
+            assert_forced_member_refused(r_res, d, r_events, &rel_chunk_snap);
+        }
+
+        let abs_manifest_bundle = create_bundle_on_disk(
+            &rel_cwd,
+            "manifest.json",
+            b"rel child manifest",
+            1024 * 1024,
+        );
+        let rel_manifest_snap = snapshot_bundle_members(&abs_manifest_bundle, 1);
+        let rel_manifest_bundle = PathBuf::from("manifest.json.chunks");
+        let rel_manifest = rel_manifest_bundle.join("manifest.json");
+        assert!(rel_manifest_bundle.is_relative());
+        assert!(rel_manifest.is_relative());
+
+        let mut rm_events = 0usize;
+        let rm_res = merge_bundle(
+            &abs_manifest_bundle,
+            Some(&rel_manifest),
+            true,
+            None,
+            |_| {
+                rm_events += 1;
+                assert!(rm_events <= 16, "progress callback call limit exceeded");
+            },
+        );
+        assert_forced_member_refused(rm_res, &rel_manifest, rm_events, &rel_manifest_snap);
+
+        write_stderr_marker(&format!("{TEST_NAME}: child completed"));
+        return;
+    }
+
+    let child_temp = common::make_temp_dir();
+    let exe = std::env::current_exe().expect("current_exe must resolve for relative-path child");
+    let child_out = std::process::Command::new(exe)
+        .current_dir(child_temp.path())
+        .env("CHUNKER_REL_CHILD", "1")
+        .args(["--exact", TEST_NAME, "--nocapture"])
+        .output()
+        .expect("spawning relative-path child process must succeed");
+    let child_stderr = String::from_utf8_lossy(&child_out.stderr);
+    let expected_child_marker = format!("{TEST_NAME}: child completed");
+    assert!(
+        child_out.status.success(),
+        "relative-path child process failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        child_out.status.code(),
+        String::from_utf8_lossy(&child_out.stdout),
+        child_stderr
+    );
+    assert!(
+        child_stderr.contains(&expected_child_marker),
+        "missing child completion marker `{expected_child_marker}` in stderr:\n{child_stderr}"
+    );
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_forced_merge_refuses_parent_traversal_member() {
+    let temp = common::make_temp_dir();
+
+    // Listed chunk selected through an existing child directory + ".."
+    let chunk_data = common::seeded_bytes(602, 1024 * 1024 + 64);
+    let chunk_bundle = create_bundle_on_disk(temp.path(), "dotdot.bin", &chunk_data, 1024 * 1024);
+    let child_dir = chunk_bundle.join("child");
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let chunk_snap = snapshot_bundle_members(&chunk_bundle, 2);
+    let traversed_chunk0 = child_dir.join("..").join("part-0000.chk");
+
+    let mut events = 0usize;
+    let res = merge_bundle(&chunk_bundle, Some(&traversed_chunk0), true, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+    assert_forced_member_refused(res, &traversed_chunk0, events, &chunk_snap);
+
+    // Manifest selected through explicit directory ending with "child/.."
+    let manifest_data = b"dotdot manifest payload";
+    let manifest_bundle =
+        create_bundle_on_disk(temp.path(), "manifest.json", manifest_data, 1024 * 1024);
+    let m_child_dir = manifest_bundle.join("child");
+    std::fs::create_dir_all(&m_child_dir).unwrap();
+    let manifest_snap = snapshot_bundle_members(&manifest_bundle, 1);
+    let traversed_bundle_dir = m_child_dir.join("..");
+    let resolved_manifest = traversed_bundle_dir.join("manifest.json");
+
+    let mut m_events = 0usize;
+    let m_res = merge_bundle(
+        &manifest_bundle,
+        Some(&traversed_bundle_dir),
+        true,
+        None,
+        |_| {
+            m_events += 1;
+            assert!(m_events <= 16, "progress callback call limit exceeded");
+        },
+    );
+    assert_forced_member_refused(m_res, &resolved_manifest, m_events, &manifest_snap);
+}
+
+#[test]
+fn test_wrapper_forced_merge_refuses_case_variant_member() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_refuses_case_variant_member";
+    let temp = common::make_temp_dir();
+
+    let data = common::seeded_bytes(603, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "case.bin", &data, 1024 * 1024);
+    let upper_manifest = bundle.join("MANIFEST.JSON");
+    match std::fs::symlink_metadata(&upper_manifest) {
+        Ok(_) => {
+            assert!(!directory_has_exact_entry_name(&bundle, "MANIFEST.JSON"));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            write_stderr_marker(&format!(
+                "{TEST_NAME}: skipped (case-insensitive alias lookup unavailable on this filesystem)"
+            ));
+            return;
+        }
+        Err(err) => panic!("{TEST_NAME}: unexpected case probe error: {err}"),
+    }
+
+    let snap = snapshot_bundle_members(&bundle, 2);
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&upper_manifest), true, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+    assert_forced_member_refused(res, &upper_manifest, events, &snap);
+
+    let upper_chunk0 = bundle.join("PART-0000.CHK");
+    assert!(std::fs::symlink_metadata(&upper_chunk0).is_ok());
+    assert!(!directory_has_exact_entry_name(&bundle, "PART-0000.CHK"));
+    let mut c_events = 0usize;
+    let c_res = merge_bundle(&bundle, Some(&upper_chunk0), true, None, |_| {
+        c_events += 1;
+        assert!(c_events <= 16, "progress callback call limit exceeded");
+    });
+    assert_forced_member_refused(c_res, &upper_chunk0, c_events, &snap);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_forced_merge_refuses_dir_symlink_parent() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_refuses_dir_symlink_parent";
+    let temp = common::make_temp_dir();
+    if !probe_symlink_kind_1314(temp.path(), TEST_NAME, create_dir_symlink, true) {
+        return;
+    }
+
+    // Listed chunk via directory symlink parent
+    let chunk_data = common::seeded_bytes(604, 1024 * 1024 + 64);
+    let chunk_bundle =
+        create_bundle_on_disk(temp.path(), "dirsym_chunk.bin", &chunk_data, 1024 * 1024);
+    let chunk_snap = snapshot_bundle_members(&chunk_bundle, 2);
+    let link_to_chunk_bundle = temp.path().join("link_chunk_bundle");
+    create_dir_symlink(&chunk_bundle, &link_to_chunk_bundle)
+        .expect("directory symlink creation must succeed after probe");
+    let linked_chunk0 = link_to_chunk_bundle.join("part-0000.chk");
+
+    let mut events = 0usize;
+    let res = merge_bundle(&chunk_bundle, Some(&linked_chunk0), true, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+    assert_forced_member_refused(res, &linked_chunk0, events, &chunk_snap);
+
+    // Manifest via directory symlink parent
+    let manifest_bundle = create_bundle_on_disk(
+        temp.path(),
+        "manifest.json",
+        b"dir symlink manifest",
+        1024 * 1024,
+    );
+    let manifest_snap = snapshot_bundle_members(&manifest_bundle, 1);
+    let link_to_manifest_bundle = temp.path().join("link_manifest_bundle");
+    create_dir_symlink(&manifest_bundle, &link_to_manifest_bundle)
+        .expect("directory symlink creation must succeed after probe");
+    let linked_manifest = link_to_manifest_bundle.join("manifest.json");
+
+    let mut m_events = 0usize;
+    let m_res = merge_bundle(
+        &manifest_bundle,
+        Some(&link_to_manifest_bundle),
+        true,
+        None,
+        |_| {
+            m_events += 1;
+            assert!(m_events <= 16, "progress callback call limit exceeded");
+        },
+    );
+    assert_forced_member_refused(m_res, &linked_manifest, m_events, &manifest_snap);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_refuses_junction_parent() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_refuses_junction_parent";
+    let temp = common::make_temp_dir();
+
+    let chunk_data = common::seeded_bytes(605, 1024 * 1024 + 64);
+    let chunk_bundle =
+        create_bundle_on_disk(temp.path(), "junc_chunk.bin", &chunk_data, 1024 * 1024);
+    let chunk_snap = snapshot_bundle_members(&chunk_bundle, 2);
+    let junc_chunk_bundle = temp.path().join("junc_chunk_bundle");
+    create_dir_junction(&chunk_bundle, &junc_chunk_bundle);
+    let linked_chunk0 = junc_chunk_bundle.join("part-0000.chk");
+
+    let mut events = 0usize;
+    let res = merge_bundle(&chunk_bundle, Some(&linked_chunk0), true, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+    assert_forced_member_refused(res, &linked_chunk0, events, &chunk_snap);
+
+    let manifest_bundle = create_bundle_on_disk(
+        temp.path(),
+        "manifest.json",
+        b"junction manifest",
+        1024 * 1024,
+    );
+    let manifest_snap = snapshot_bundle_members(&manifest_bundle, 1);
+    let junc_manifest_bundle = temp.path().join("junc_manifest_bundle");
+    create_dir_junction(&manifest_bundle, &junc_manifest_bundle);
+    let linked_manifest = junc_manifest_bundle.join("manifest.json");
+
+    let mut m_events = 0usize;
+    let m_res = merge_bundle(
+        &manifest_bundle,
+        Some(&junc_manifest_bundle),
+        true,
+        None,
+        |_| {
+            m_events += 1;
+            assert!(m_events <= 16, "progress callback call limit exceeded");
+        },
+    );
+    assert_forced_member_refused(m_res, &linked_manifest, m_events, &manifest_snap);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_forced_merge_refuses_listed_chunk_when_outside_hard_link_exists() {
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(606, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "hl_refuse.bin", &data, 1024 * 1024);
+
+    let chunk0_path = bundle.join("part-0000.chk");
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_copy = outside_dir.join("chunk-copy.chk");
+    std::fs::hard_link(&chunk0_path, &outside_copy).unwrap();
+
+    let mut snap = snapshot_bundle_members(&bundle, 2);
+    snap.push((outside_copy.clone(), read_fixture(&outside_copy)));
+
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&chunk0_path), true, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+    assert_forced_member_refused(res, &chunk0_path, events, &snap);
+}
+
+#[test]
+fn test_wrapper_forced_merge_allows_dir_symlink_to_different_folder() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_allows_dir_symlink_to_different_folder";
+    let temp = common::make_temp_dir();
+    if !probe_symlink_kind_1314(temp.path(), TEST_NAME, create_dir_symlink, true) {
+        return;
+    }
+
+    let data = common::seeded_bytes(607, 1024 * 1024 + 64);
+    let real_bundle = create_bundle_on_disk(temp.path(), "allow_sym.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&real_bundle, 2);
+    let bundle_link = temp.path().join("bundle_dir_link");
+    create_dir_symlink(&real_bundle, &bundle_link)
+        .expect("bundle directory symlink must succeed after probe");
+
+    let real_out = temp.path().join("real_out_dir");
+    std::fs::create_dir_all(&real_out).unwrap();
+    let real_dest_file = real_out.join("existing.bin");
+    std::fs::write(&real_dest_file, b"previous outside bytes").unwrap();
+    let out_link = temp.path().join("out_dir_link");
+    create_dir_symlink(&real_out, &out_link)
+        .expect("output directory symlink must succeed after probe");
+    let dest = out_link.join("existing.bin");
+
+    let res = merge_bundle(&bundle_link, Some(&dest), true, None, |_| {});
+    assert_forced_merge_allowed(&real_bundle, res, &dest, &data, &snap);
+    assert_eq!(read_fixture(&real_dest_file), data);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_allows_junction_to_different_folder() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_allows_junction_to_different_folder";
+    let temp = common::make_temp_dir();
+
+    let data = common::seeded_bytes(608, 1024 * 1024 + 64);
+    let real_bundle = create_bundle_on_disk(temp.path(), "allow_junc.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&real_bundle, 2);
+    let bundle_junc = temp.path().join("bundle_dir_junc");
+    create_dir_junction(&real_bundle, &bundle_junc);
+
+    let real_out = temp.path().join("real_out_junc");
+    std::fs::create_dir_all(&real_out).unwrap();
+    let real_dest_file = real_out.join("existing.bin");
+    std::fs::write(&real_dest_file, b"previous junction outside bytes").unwrap();
+    let out_junc = temp.path().join("out_dir_junc");
+    create_dir_junction(&real_out, &out_junc);
+    let dest = out_junc.join("existing.bin");
+
+    let res = merge_bundle(&bundle_junc, Some(&dest), true, None, |_| {});
+    assert_forced_merge_allowed(&real_bundle, res, &dest, &data, &snap);
+    assert_eq!(read_fixture(&real_dest_file), data);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_forced_merge_allows_outside_final_file_symlink_to_member() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_allows_outside_final_file_symlink_to_member";
+    let temp = common::make_temp_dir();
+    if !probe_symlink_kind_1314(temp.path(), TEST_NAME, create_file_symlink, false) {
+        return;
+    }
+
+    let data = common::seeded_bytes(609, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "final_sym.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let link_to_manifest = outside_dir.join("sym-to-manifest.json");
+    create_file_symlink(&bundle.join("manifest.json"), &link_to_manifest)
+        .expect("file symlink to manifest must succeed after probe");
+    let m_res = merge_bundle(&bundle, Some(&link_to_manifest), true, None, |_| {});
+    assert_forced_merge_allowed(&bundle, m_res, &link_to_manifest, &data, &snap);
+
+    let link_to_chunk0 = outside_dir.join("sym-to-chunk0.chk");
+    create_file_symlink(&bundle.join("part-0000.chk"), &link_to_chunk0)
+        .expect("file symlink to chunk must succeed after probe");
+    let c_res = merge_bundle(&bundle, Some(&link_to_chunk0), true, None, |_| {});
+    assert_forced_merge_allowed(&bundle, c_res, &link_to_chunk0, &data, &snap);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_forced_merge_allows_outside_hard_link_to_member() {
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(610, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "hl_allow_out.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_copy = outside_dir.join("chunk-copy.chk");
+    std::fs::hard_link(bundle.join("part-0000.chk"), &outside_copy).unwrap();
+
+    let res = merge_bundle(&bundle, Some(&outside_copy), true, None, |_| {});
+    assert_forced_merge_allowed(&bundle, res, &outside_copy, &data, &snap);
+}
+
+#[test]
+fn test_wrapper_forced_merge_allows_same_dir_hard_link_to_member() {
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(611, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "hl_allow_same.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let same_dir_copy = bundle.join("chunk-copy.chk");
+    std::fs::hard_link(bundle.join("part-0000.chk"), &same_dir_copy).unwrap();
+
+    let res = merge_bundle(&bundle, Some(&same_dir_copy), true, None, |_| {});
+    assert_forced_merge_allowed(&bundle, res, &same_dir_copy, &data, &snap);
+}
+
+#[test]
+fn test_wrapper_forced_merge_allows_distinct_case_entry_in_case_sensitive_dir() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_allows_distinct_case_entry_in_case_sensitive_dir";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(612, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "cs_allow.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let upper_manifest = bundle.join("MANIFEST.JSON");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&upper_manifest)
+    {
+        Ok(mut f) => {
+            use std::io::Write as _;
+            f.write_all(b"unrelated distinct case entry").unwrap();
+            f.flush().unwrap();
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            write_stderr_marker(&format!(
+                "{TEST_NAME}: skipped (case-sensitive control unavailable on this Windows run)"
+            ));
+            return;
+        }
+        Err(err) => panic!("{TEST_NAME}: unexpected case-sensitivity probe error: {err}"),
+    }
+
+    assert!(directory_has_exact_entry_name(&bundle, "manifest.json"));
+    assert!(directory_has_exact_entry_name(&bundle, "MANIFEST.JSON"));
+    assert_snapshot_unchanged(&snap);
+
+    let res = merge_bundle(&bundle, Some(&upper_manifest), true, None, |_| {});
+    assert_forced_merge_allowed(&bundle, res, &upper_manifest, &data, &snap);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_forced_merge_allows_absent_destination() {
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(613, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "absent_force.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let absent_inside = bundle.join("restored_inside.bin");
+    assert_eq!(
+        std::fs::symlink_metadata(&absent_inside)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    let in_res = merge_bundle(&bundle, Some(&absent_inside), true, None, |_| {});
+    assert_forced_merge_allowed(&bundle, in_res, &absent_inside, &data, &snap);
+
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let absent_outside = outside_dir.join("restored_outside.bin");
+    assert_eq!(
+        std::fs::symlink_metadata(&absent_outside)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    let out_res = merge_bundle(&bundle, Some(&absent_outside), true, None, |_| {});
+    assert_forced_merge_allowed(&bundle, out_res, &absent_outside, &data, &snap);
+}
+
+#[test]
+fn test_wrapper_forced_merge_refuses_case_variant_of_symlinked_listed_chunk() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_refuses_case_variant_of_symlinked_listed_chunk";
+    let temp = common::make_temp_dir();
+    if !probe_symlink_kind_1314(temp.path(), TEST_NAME, create_file_symlink, false) {
+        return;
+    }
+
+    let data = common::seeded_bytes(614, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "sym_member.bin", &data, 1024 * 1024);
+
+    let outside_dir = temp.path().join("outside_chunk_store");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let real_chunk0 = outside_dir.join("real_chunk0.chk");
+    let chunk0_path = bundle.join("part-0000.chk");
+    std::fs::rename(&chunk0_path, &real_chunk0).unwrap();
+    create_file_symlink(&real_chunk0, &chunk0_path)
+        .expect("symlinked listed chunk fixture must succeed after probe");
+
+    verify_bundle(&bundle, None, |_| {}).unwrap();
+
+    let upper_chunk0 = bundle.join("PART-0000.CHK");
+    match std::fs::symlink_metadata(&upper_chunk0) {
+        Ok(meta) => {
+            assert!(meta.file_type().is_symlink());
+            assert!(!directory_has_exact_entry_name(&bundle, "PART-0000.CHK"));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            write_stderr_marker(&format!(
+                "{TEST_NAME}: skipped (case-insensitive alias lookup unavailable on this filesystem)"
+            ));
+            return;
+        }
+        Err(err) => panic!("{TEST_NAME}: unexpected case probe error: {err}"),
+    }
+
+    let manifest_path = bundle.join("manifest.json");
+    let chunk1_path = bundle.join("part-0001.chk");
+    let snap = vec![
+        (manifest_path.clone(), read_fixture(&manifest_path)),
+        (real_chunk0.clone(), read_fixture(&real_chunk0)),
+        (chunk1_path.clone(), read_fixture(&chunk1_path)),
+    ];
+
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&upper_chunk0), true, None, |_| {
+        events += 1;
+        assert!(events <= 16, "progress callback call limit exceeded");
+    });
+
+    assert_forced_member_refused(res, &upper_chunk0, events, &snap);
+    let link_meta = std::fs::symlink_metadata(&chunk0_path).unwrap();
+    assert!(link_meta.file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&chunk0_path).unwrap(), real_chunk0);
+    verify_bundle(&bundle, None, |_| {}).unwrap();
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_forced_merge_allows_case_variant_of_unlisted_symlink_to_member() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_allows_case_variant_of_unlisted_symlink_to_member";
+    let temp = common::make_temp_dir();
+    if !probe_symlink_kind_1314(temp.path(), TEST_NAME, create_file_symlink, false) {
+        return;
+    }
+
+    let data = common::seeded_bytes(615, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "unlisted_sym.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let alias_link = bundle.join("alias-link.chk");
+    create_file_symlink(&bundle.join("part-0000.chk"), &alias_link)
+        .expect("unlisted symlink fixture must succeed after probe");
+
+    let upper_alias = bundle.join("ALIAS-LINK.CHK");
+    match std::fs::symlink_metadata(&upper_alias) {
+        Ok(meta) => {
+            assert!(meta.file_type().is_symlink());
+            assert!(!directory_has_exact_entry_name(&bundle, "ALIAS-LINK.CHK"));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            write_stderr_marker(&format!(
+                "{TEST_NAME}: skipped (case-insensitive alias lookup unavailable on this filesystem)"
+            ));
+            return;
+        }
+        Err(err) => panic!("{TEST_NAME}: unexpected case probe error: {err}"),
+    }
+
+    let res = merge_bundle(&bundle, Some(&upper_alias), true, None, |_| {});
+    assert_forced_merge_allowed(&bundle, res, &upper_alias, &data, &snap);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+fn read_bytes_via_file(path: &Path) -> Vec<u8> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).expect("open file for reading");
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).expect("read file bytes");
+    buf
+}
+
+#[cfg(windows)]
+fn verbatim_child(dir: &Path, name: &str) -> PathBuf {
+    let verbatim_dir = std::fs::canonicalize(dir).expect("canonicalize dir for verbatim path");
+    let path = verbatim_dir.join(name);
+    assert!(
+        path.to_string_lossy().starts_with(r"\\?\"),
+        "expected verbatim \\\\?\\ path, got {}",
+        path.display()
+    );
+    path
+}
+
+#[cfg(windows)]
+fn dir_x_short_name(dir: &Path, long_name: &str) -> Option<String> {
+    let output = std::process::Command::new("cmd")
+        .args(["/d", "/c", "dir", "/x"])
+        .arg(dir)
+        .output()
+        .expect("run cmd /d /c dir /x");
+    assert!(
+        output.status.success(),
+        "dir /x failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let trimmed = line.trim_end();
+        let prefix = if let Some(p) = trimmed.strip_suffix(long_name) {
+            p
+        } else if let Some(pos) = trimmed.find(&format!(" {long_name} [")) {
+            &trimmed[..=pos]
+        } else {
+            continue;
+        };
+        if !prefix.ends_with(' ') && !prefix.ends_with('\t') {
+            continue;
+        }
+        if let Some(candidate) = prefix.split_whitespace().last() {
+            if candidate.contains('~') && !candidate.eq_ignore_ascii_case(long_name) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+struct SymlinkMemberBundle {
+    bundle: PathBuf,
+    data: Vec<u8>,
+    real_target: PathBuf,
+    chunk0_bytes: Vec<u8>,
+    alias_link: PathBuf,
+}
+
+#[cfg(windows)]
+fn setup_symlink_member_bundle(
+    root: &Path,
+    test_name: &str,
+    seed: u64,
+) -> Option<SymlinkMemberBundle> {
+    if !probe_symlink_kind_1314(root, test_name, create_file_symlink, false) {
+        return None;
+    }
+
+    let data = common::seeded_bytes(seed, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(root, "sym_round_b.bin", &data, 1024 * 1024);
+    let orig_chunk0 = bundle.join("part-0000.chk");
+    let chunk0_bytes = read_bytes_via_file(&orig_chunk0);
+
+    let real_target = root.join("real_chunk0.bin");
+    std::fs::write(&real_target, &chunk0_bytes).expect("write real_chunk0.bin");
+    std::fs::remove_file(&orig_chunk0).expect("remove original part-0000.chk");
+    create_file_symlink(&real_target, &orig_chunk0).expect("create symlink part-0000.chk");
+
+    let alias_link = bundle.join("alias-link.chk");
+    create_file_symlink(&real_target, &alias_link).expect("create symlink alias-link.chk");
+
+    verify_bundle(&bundle, None, |_| {}).expect("bundle with symlink chunk 0 must verify");
+    Some(SymlinkMemberBundle {
+        bundle,
+        data,
+        real_target,
+        chunk0_bytes,
+        alias_link,
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_refuses_trailing_dot_and_space_on_listed_regular_member() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_refuses_trailing_dot_and_space_on_listed_regular_member";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(701, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "reg_dot_space.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    for suffix in ["part-0000.chk.", "part-0000.chk "] {
+        let dest = bundle.join(suffix);
+        let mut events = 0usize;
+        let res = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1);
+        assert_forced_member_refused(res, &dest, events, &snap);
+        verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_refuses_trailing_dot_and_space_on_listed_symlink_member() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_refuses_trailing_dot_and_space_on_listed_symlink_member";
+    let temp = common::make_temp_dir();
+    let Some(SymlinkMemberBundle {
+        bundle,
+        real_target,
+        chunk0_bytes,
+        ..
+    }) = setup_symlink_member_bundle(temp.path(), TEST_NAME, 702)
+    else {
+        return;
+    };
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    for suffix in ["part-0000.chk.", "part-0000.chk "] {
+        let dest = bundle.join(suffix);
+        let mut events = 0usize;
+        let res = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1);
+        assert_forced_member_refused(res, &dest, events, &snap);
+        assert!(
+            std::fs::symlink_metadata(bundle.join("part-0000.chk"))
+                .expect("symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "part-0000.chk must remain a symlink"
+        );
+        assert_eq!(read_bytes_via_file(&real_target), chunk0_bytes);
+        verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_allows_trailing_dot_and_space_on_unlisted_symlink() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_allows_trailing_dot_and_space_on_unlisted_symlink";
+    let temp = common::make_temp_dir();
+    let Some(SymlinkMemberBundle {
+        bundle,
+        data,
+        real_target,
+        chunk0_bytes,
+        alias_link,
+    }) = setup_symlink_member_bundle(temp.path(), TEST_NAME, 703)
+    else {
+        return;
+    };
+
+    for suffix in ["alias-link.chk.", "alias-link.chk "] {
+        if !alias_link.exists() {
+            create_file_symlink(&real_target, &alias_link).expect("recreate alias-link.chk");
+        }
+        let snap = snapshot_bundle_members(&bundle, 2);
+        let dest = bundle.join(suffix);
+        let res = merge_bundle(&bundle, Some(&dest), true, None, |_| {});
+        assert_forced_merge_allowed(&bundle, res, &dest, &data, &snap);
+        assert!(
+            std::fs::symlink_metadata(bundle.join("part-0000.chk"))
+                .expect("symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "listed symlink part-0000.chk must remain a symlink"
+        );
+        assert_eq!(read_bytes_via_file(&real_target), chunk0_bytes);
+        let _ = std::fs::remove_file(&alias_link);
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_allows_verbatim_trailing_dot_and_space_on_listed_regular_member() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_allows_verbatim_trailing_dot_and_space_on_listed_regular_member";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(704, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "verb_reg.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    for suffix in ["part-0000.chk.", "part-0000.chk "] {
+        let dest = verbatim_child(&bundle, suffix);
+        let res = merge_bundle(&bundle, Some(&dest), true, None, |_| {});
+        let out = res.unwrap_or_else(|e| panic!("verbatim {suffix:?} should succeed: {e}"));
+        assert_eq!(out, dest);
+        assert_eq!(read_bytes_via_file(&dest), data);
+        assert!(
+            std::fs::symlink_metadata(&dest)
+                .expect("verbatim entry metadata")
+                .is_file()
+        );
+        for (path, expected_bytes) in &snap {
+            let vpath = verbatim_child(
+                path.parent().unwrap(),
+                &path.file_name().unwrap().to_string_lossy(),
+            );
+            assert_eq!(read_bytes_via_file(&vpath), *expected_bytes);
+        }
+        verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_allows_verbatim_trailing_dot_and_space_on_listed_symlink_member() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_allows_verbatim_trailing_dot_and_space_on_listed_symlink_member";
+    let temp = common::make_temp_dir();
+    let Some(SymlinkMemberBundle {
+        bundle,
+        data,
+        real_target,
+        chunk0_bytes,
+        ..
+    }) = setup_symlink_member_bundle(temp.path(), TEST_NAME, 705)
+    else {
+        return;
+    };
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    for suffix in ["part-0000.chk.", "part-0000.chk "] {
+        let dest = verbatim_child(&bundle, suffix);
+        let res = merge_bundle(&bundle, Some(&dest), true, None, |_| {});
+        let out = res.unwrap_or_else(|e| panic!("verbatim {suffix:?} should succeed: {e}"));
+        assert_eq!(out, dest);
+        assert_eq!(read_bytes_via_file(&dest), data);
+        let v_member = verbatim_child(&bundle, "part-0000.chk");
+        assert!(
+            std::fs::symlink_metadata(&v_member)
+                .expect("verbatim member symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "unsuffixed part-0000.chk must remain a symlink"
+        );
+        assert_eq!(read_bytes_via_file(&real_target), chunk0_bytes);
+        for (path, expected_bytes) in &snap {
+            assert_eq!(read_bytes_via_file(path), *expected_bytes);
+        }
+        verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_refuses_8dot3_short_name_of_listed_regular_member() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_refuses_8dot3_short_name_of_listed_regular_member";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(706, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "short_reg.bin", &data, 1024 * 1024);
+    let Some(short_name) = dir_x_short_name(&bundle, "part-0000.chk") else {
+        write_stderr_marker(&format!(
+            "{TEST_NAME}: skipped (8.3 short names unavailable)"
+        ));
+        return;
+    };
+
+    let snap = snapshot_bundle_members(&bundle, 2);
+    let dest = bundle.join(&short_name);
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1);
+    assert_forced_member_refused(res, &dest, events, &snap);
+    verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_refuses_8dot3_short_name_of_listed_symlink_member() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_refuses_8dot3_short_name_of_listed_symlink_member";
+    let temp = common::make_temp_dir();
+    let Some(SymlinkMemberBundle {
+        bundle,
+        real_target,
+        chunk0_bytes,
+        ..
+    }) = setup_symlink_member_bundle(temp.path(), TEST_NAME, 707)
+    else {
+        return;
+    };
+    let Some(short_name) = dir_x_short_name(&bundle, "part-0000.chk") else {
+        write_stderr_marker(&format!(
+            "{TEST_NAME}: skipped (8.3 short names unavailable)"
+        ));
+        return;
+    };
+
+    let snap = snapshot_bundle_members(&bundle, 2);
+    let dest = bundle.join(&short_name);
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1);
+    assert_forced_member_refused(res, &dest, events, &snap);
+    assert!(
+        std::fs::symlink_metadata(bundle.join("part-0000.chk"))
+            .expect("symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "part-0000.chk must remain a symlink"
+    );
+    assert_eq!(read_bytes_via_file(&real_target), chunk0_bytes);
+    verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_allows_8dot3_short_name_of_unlisted_symlink() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_allows_8dot3_short_name_of_unlisted_symlink";
+    let temp = common::make_temp_dir();
+    let Some(SymlinkMemberBundle {
+        bundle,
+        data,
+        real_target,
+        chunk0_bytes,
+        ..
+    }) = setup_symlink_member_bundle(temp.path(), TEST_NAME, 708)
+    else {
+        return;
+    };
+    let Some(short_name) = dir_x_short_name(&bundle, "alias-link.chk") else {
+        write_stderr_marker(&format!(
+            "{TEST_NAME}: skipped (8.3 short names unavailable)"
+        ));
+        return;
+    };
+
+    let snap = snapshot_bundle_members(&bundle, 2);
+    let dest = bundle.join(&short_name);
+    let res = merge_bundle(&bundle, Some(&dest), true, None, |_| {});
+    assert_forced_merge_allowed(&bundle, res, &dest, &data, &snap);
+    assert!(
+        std::fs::symlink_metadata(bundle.join("part-0000.chk"))
+            .expect("symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "listed symlink part-0000.chk must remain a symlink"
+    );
+    assert_eq!(read_bytes_via_file(&real_target), chunk0_bytes);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_rejects_wildcard_star_and_question_and_allows_verbatim_parent() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_rejects_wildcard_star_and_question_and_allows_verbatim_parent";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(709, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "wildcard_test.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    for bad_name in ["part-*.chk", "part-000?.chk"] {
+        let dest = bundle.join(bad_name);
+        let mut events = 0usize;
+        let err = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1)
+            .expect_err("wildcard filename must be rejected");
+        assert_eq!(events, 0);
+        let expected_msg = format!(
+            "Merge output filename contains a wildcard: {}",
+            dest.display()
+        );
+        match err {
+            ChunkerError::InvalidArgument(ref msg) => assert_eq!(msg, &expected_msg),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        assert_eq!(err.to_string(), format!("Invalid argument: {expected_msg}"));
+        for (path, expected_bytes) in &snap {
+            assert_eq!(read_bytes_via_file(path), *expected_bytes);
+        }
+    }
+
+    let ok_dest = std::fs::canonicalize(&bundle)
+        .expect("canonicalize bundle")
+        .join("merged_verbatim_ok.bin");
+    let res = merge_bundle(&bundle, Some(&ok_dest), true, None, |_| {});
+    assert_forced_merge_allowed(&bundle, res, &ok_dest, &data, &snap);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[test]
+fn test_wrapper_forced_merge_member_refusal_precedes_occupied_tmp_file() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_member_refusal_precedes_occupied_tmp_file";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(710, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "tmp_order.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let dest = bundle.join("part-0000.chk");
+    let tmp_sentinel = bundle.join("part-0000.chk.tmp");
+    let sentinel_bytes = b"occupied-tmp-sentinel".to_vec();
+    std::fs::write(&tmp_sentinel, &sentinel_bytes).expect("write occupied .tmp sentinel");
+
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1);
+    assert_bundle_member_refusal(res, &dest);
+    assert_eq!(events, 0);
+    for (path, expected_bytes) in &snap {
+        assert_eq!(read_bytes_via_file(path), *expected_bytes);
+    }
+    assert_eq!(read_bytes_via_file(&tmp_sentinel), sentinel_bytes);
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn test_wrapper_forced_merge_allows_unlisted_literal_wildcard_names_on_non_windows() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_allows_unlisted_literal_wildcard_names_on_non_windows";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(711, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "nonwin_wildcard.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    for name in ["out-*.bin", "out-?.bin"] {
+        let dest = bundle.join(name);
+        let res = merge_bundle(&bundle, Some(&dest), true, None, |_| {});
+        assert_forced_merge_allowed(&bundle, res, &dest, &data, &snap);
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+fn assert_contextual_lookup_io_error(
+    err: ChunkerError,
+    expected_dest: &Path,
+    expected_cause: &std::io::Error,
+) {
+    use std::error::Error as _;
+
+    let expected_display = format!(
+        "I/O error: Merge output destination could not be checked: {}: {}",
+        expected_dest.display(),
+        expected_cause
+    );
+    let actual_display = err.to_string();
+    assert_eq!(actual_display, expected_display);
+
+    match err {
+        ChunkerError::Io(ref outer) => {
+            assert_eq!(
+                outer.kind(),
+                expected_cause.kind(),
+                "outer ErrorKind mismatch: {outer:?}"
+            );
+            let cause = outer
+                .source()
+                .expect("contextual Io error must preserve original io::Error as source")
+                .downcast_ref::<std::io::Error>()
+                .expect("underlying source must downcast to std::io::Error");
+            assert_eq!(
+                cause.kind(),
+                expected_cause.kind(),
+                "cause ErrorKind mismatch"
+            );
+            assert_eq!(
+                cause.raw_os_error(),
+                expected_cause.raw_os_error(),
+                "cause raw_os_error mismatch"
+            );
+            assert_eq!(cause.to_string(), expected_cause.to_string());
+        }
+        other => panic!("expected ChunkerError::Io, got {other:?}"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_propagates_non_not_found_lookup_error() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_propagates_non_not_found_lookup_error";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(712, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "lookup_err.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let dest = bundle.join("non_member_lookup_err.bin");
+    let raw_os_code = 5;
+    let fixture_err = std::io::Error::from_raw_os_error(raw_os_code);
+    assert_eq!(fixture_err.kind(), ErrorKind::PermissionDenied);
+
+    let mut lookup_calls = 0usize;
+    let mut events = 0usize;
+    let err = chunker_core::merge::merge_with_member_lookup_unstable(
+        &bundle,
+        Some(&dest),
+        true,
+        None,
+        |path| {
+            lookup_calls += 1;
+            assert!(
+                lookup_calls <= 1,
+                "unexpected extra lookup for {}",
+                path.display()
+            );
+            assert_eq!(path, dest);
+            Err(std::io::Error::from_raw_os_error(raw_os_code))
+        },
+        |_| events += 1,
+    )
+    .expect_err("non-NotFound lookup error must propagate");
+
+    assert_eq!(lookup_calls, 1);
+    assert_eq!(events, 0);
+    let expected_cause = std::io::Error::from_raw_os_error(raw_os_code);
+    assert_contextual_lookup_io_error(err, &dest, &expected_cause);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    for (path, expected_bytes) in &snap {
+        assert_eq!(read_bytes_via_file(path), *expected_bytes);
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+fn bundle_supports_case_insensitive_lookup(bundle: &Path, test_name: &str) -> bool {
+    let probe_lower = bundle.join("case_probe_nonmember.txt");
+    std::fs::write(&probe_lower, b"probe").expect("write disposable case probe file");
+    let probe_upper = bundle.join("CASE_PROBE_NONMEMBER.TXT");
+    let result = std::fs::symlink_metadata(&probe_upper);
+    std::fs::remove_file(&probe_lower).expect("remove disposable case probe file");
+
+    match result {
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            write_stderr_marker(&format!(
+                "{test_name}: skipped (case-insensitive mixed-case fixture unavailable on case-sensitive directory)"
+            ));
+            false
+        }
+        Err(err) => panic!("{test_name}: unexpected case-sensitivity probe error: {err}"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_refuses_mixed_case_stored_chunk() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_refuses_mixed_case_stored_chunk";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(713, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "mixed_case_chunk.bin", &data, 1024 * 1024);
+    if !bundle_supports_case_insensitive_lookup(&bundle, TEST_NAME) {
+        return;
+    }
+
+    let lower_chunk0 = bundle.join("part-0000.chk");
+    let mixed_chunk0 = bundle.join("Part-0000.chk");
+    let temp_rename = bundle.join("part-0000.chk.case_tmp");
+    std::fs::rename(&lower_chunk0, &temp_rename).expect("rename chunk0 to temp name");
+    std::fs::rename(&temp_rename, &mixed_chunk0).expect("rename chunk0 to Part-0000.chk");
+
+    assert!(directory_has_exact_entry_name(&bundle, "Part-0000.chk"));
+    assert!(!directory_has_exact_entry_name(&bundle, "part-0000.chk"));
+    verify_bundle(&bundle, None, |_| {}).expect("bundle with Part-0000.chk must verify");
+
+    let chunk0_bytes = read_bytes_via_file(&mixed_chunk0);
+    let chunk1_bytes = read_bytes_via_file(&bundle.join("part-0001.chk"));
+    let manifest_bytes = read_bytes_via_file(&bundle.join("manifest.json"));
+
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&mixed_chunk0), true, None, |_| events += 1);
+    assert_bundle_member_refusal(res, &mixed_chunk0);
+    assert_eq!(events, 0);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&mixed_chunk0))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(read_bytes_via_file(&mixed_chunk0), chunk0_bytes);
+    assert_eq!(
+        read_bytes_via_file(&bundle.join("part-0001.chk")),
+        chunk1_bytes
+    );
+    assert_eq!(
+        read_bytes_via_file(&bundle.join("manifest.json")),
+        manifest_bytes
+    );
+    verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_refuses_mixed_case_stored_manifest() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_refuses_mixed_case_stored_manifest";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(714, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "mixed_case_manifest.bin", &data, 1024 * 1024);
+    if !bundle_supports_case_insensitive_lookup(&bundle, TEST_NAME) {
+        return;
+    }
+
+    let lower_manifest = bundle.join("manifest.json");
+    let mixed_manifest = bundle.join("Manifest.json");
+    let temp_rename = bundle.join("manifest.json.case_tmp");
+    std::fs::rename(&lower_manifest, &temp_rename).expect("rename manifest to temp name");
+    std::fs::rename(&temp_rename, &mixed_manifest).expect("rename manifest to Manifest.json");
+
+    assert!(directory_has_exact_entry_name(&bundle, "Manifest.json"));
+    assert!(!directory_has_exact_entry_name(&bundle, "manifest.json"));
+    verify_bundle(&bundle, None, |_| {}).expect("bundle with Manifest.json must verify");
+
+    let manifest_bytes = read_bytes_via_file(&mixed_manifest);
+    let chunk0_bytes = read_bytes_via_file(&bundle.join("part-0000.chk"));
+    let chunk1_bytes = read_bytes_via_file(&bundle.join("part-0001.chk"));
+
+    let mut events = 0usize;
+    let res = merge_bundle(&bundle, Some(&mixed_manifest), true, None, |_| events += 1);
+    assert_bundle_member_refusal(res, &mixed_manifest);
+    assert_eq!(events, 0);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&mixed_manifest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(read_bytes_via_file(&mixed_manifest), manifest_bytes);
+    assert_eq!(
+        read_bytes_via_file(&bundle.join("part-0000.chk")),
+        chunk0_bytes
+    );
+    assert_eq!(
+        read_bytes_via_file(&bundle.join("part-0001.chk")),
+        chunk1_bytes
+    );
+    verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_canonical_case_probe_propagates_error() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_canonical_case_probe_propagates_error";
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(715, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "case_probe_seam.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let dest = bundle.join("Part-0000.chk");
+    let raw_os_code = 5;
+    let fixture_err = std::io::Error::from_raw_os_error(raw_os_code);
+    assert_eq!(fixture_err.kind(), ErrorKind::PermissionDenied);
+
+    let mut lookup_calls = 0usize;
+    let mut events = 0usize;
+    let err = chunker_core::merge::merge_with_member_lookup_unstable(
+        &bundle,
+        Some(&dest),
+        true,
+        None,
+        |path| {
+            lookup_calls += 1;
+            assert!(
+                lookup_calls <= 2,
+                "unexpected third lookup for {}",
+                path.display()
+            );
+            if lookup_calls == 1 {
+                assert_eq!(path, dest);
+                Ok(std::ffi::OsString::from("Part-0000.chk"))
+            } else {
+                assert_eq!(path, bundle.join("part-0000.chk"));
+                Err(std::io::Error::from_raw_os_error(raw_os_code))
+            }
+        },
+        |_| events += 1,
+    )
+    .expect_err("second lookup non-NotFound error must propagate");
+
+    assert_eq!(lookup_calls, 2);
+    assert_eq!(events, 0);
+    let expected_cause = std::io::Error::from_raw_os_error(raw_os_code);
+    assert_contextual_lookup_io_error(err, &dest, &expected_cause);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    for (path, expected_bytes) in &snap {
+        assert_eq!(read_bytes_via_file(path), *expected_bytes);
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+fn run_canonical_case_probe_allowed_test(
+    test_name: &str,
+    seed: u64,
+    out_filename: &str,
+    second_lookup: fn() -> std::io::Result<std::ffi::OsString>,
+) {
+    let temp = common::make_temp_dir();
+    let chunk_size = 1024 * 1024usize;
+    let data = common::seeded_bytes(seed, chunk_size + 64);
+    let bundle = create_bundle_on_disk(
+        temp.path(),
+        "case_probe_allow.bin",
+        &data,
+        chunk_size as u64,
+    );
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let dest = bundle.join(out_filename);
+    let expected_second_path = bundle.join("part-0000.chk");
+    let mut lookup_calls = 0usize;
+    let mut events = Vec::new();
+
+    let returned = chunker_core::merge::merge_with_member_lookup_unstable(
+        &bundle,
+        Some(&dest),
+        true,
+        None,
+        |path| {
+            lookup_calls += 1;
+            assert!(
+                lookup_calls <= 2,
+                "{test_name}: unexpected third lookup call for {}",
+                path.display()
+            );
+            if lookup_calls == 1 {
+                assert_eq!(path, dest);
+                Ok(std::ffi::OsString::from("Part-0000.chk"))
+            } else {
+                assert_eq!(path, expected_second_path);
+                second_lookup()
+            }
+        },
+        |ev| events.push(ev),
+    )
+    .unwrap_or_else(|e| panic!("{test_name}: merge should succeed, got {e}"));
+
+    assert_eq!(lookup_calls, 2);
+    assert_eq!(returned, dest);
+    assert_eq!(read_bytes_via_file(&dest), data);
+
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].operation, chunker_core::OperationKind::Merge);
+    assert_eq!(events[0].current_chunk, 0);
+    assert_eq!(events[0].total_chunks, 2);
+    assert_eq!(events[0].bytes_processed, chunk_size as u64);
+    assert_eq!(events[0].total_bytes, data.len() as u64);
+    assert_eq!(events[1].operation, chunker_core::OperationKind::Merge);
+    assert_eq!(events[1].current_chunk, 1);
+    assert_eq!(events[1].total_chunks, 2);
+    assert_eq!(events[1].bytes_processed, data.len() as u64);
+    assert_eq!(events[1].total_bytes, data.len() as u64);
+
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    for (path, expected_bytes) in &snap {
+        assert_eq!(read_bytes_via_file(path), *expected_bytes);
+    }
+    verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+
+    write_stderr_marker(&format!("{test_name}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_canonical_case_probe_allows_different_stored_name() {
+    run_canonical_case_probe_allowed_test(
+        "test_wrapper_forced_merge_canonical_case_probe_allows_different_stored_name",
+        716,
+        "harmless_nonmember_diff_name.bin",
+        || Ok(std::ffi::OsString::from("part-0000.chk")),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_canonical_case_probe_allows_not_found() {
+    run_canonical_case_probe_allowed_test(
+        "test_wrapper_forced_merge_canonical_case_probe_allows_not_found",
+        717,
+        "harmless_nonmember_not_found.bin",
+        || Err(std::io::Error::from_raw_os_error(2)),
+    );
+}
+
+#[cfg(windows)]
+fn run_initial_lookup_allowed_test(
+    test_name: &str,
+    seed: u64,
+    out_filename: &str,
+    first_lookup: fn() -> std::io::Result<std::ffi::OsString>,
+) {
+    let temp = common::make_temp_dir();
+    let chunk_size = 1024 * 1024usize;
+    let data = common::seeded_bytes(seed, chunk_size + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "init_allow.bin", &data, chunk_size as u64);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let dest = bundle.join(out_filename);
+    let mut lookup_calls = 0usize;
+    let mut events = Vec::new();
+
+    let returned = chunker_core::merge::merge_with_member_lookup_unstable(
+        &bundle,
+        Some(&dest),
+        true,
+        None,
+        |path| {
+            lookup_calls += 1;
+            assert!(
+                lookup_calls <= 1,
+                "{test_name}: unexpected extra lookup call for {}",
+                path.display()
+            );
+            assert_eq!(path, dest);
+            first_lookup()
+        },
+        |ev| events.push(ev),
+    )
+    .unwrap_or_else(|e| panic!("{test_name}: merge should succeed, got {e}"));
+
+    assert_eq!(lookup_calls, 1);
+    assert_eq!(returned, dest);
+    assert_eq!(read_bytes_via_file(&dest), data);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].bytes_processed, chunk_size as u64);
+    assert_eq!(events[1].bytes_processed, data.len() as u64);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    for (path, expected_bytes) in &snap {
+        assert_eq!(read_bytes_via_file(path), *expected_bytes);
+    }
+    verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+    write_stderr_marker(&format!("{TEST_NAME}: completed", TEST_NAME = test_name));
+}
+
+#[cfg(windows)]
+fn run_lookup_refusal_test(
+    test_name: &str,
+    seed: u64,
+    out_filename: &str,
+    is_second_lookup: bool,
+    injected_err: fn() -> std::io::Error,
+) {
+    let temp = common::make_temp_dir();
+    let data = common::seeded_bytes(seed, 1024 * 1024 + 64);
+    let bundle = create_bundle_on_disk(temp.path(), "lookup_refuse.bin", &data, 1024 * 1024);
+    let snap = snapshot_bundle_members(&bundle, 2);
+
+    let dest = bundle.join(out_filename);
+    let expected_second = bundle.join("part-0000.chk");
+    let max_calls = if is_second_lookup { 2 } else { 1 };
+    let mut lookup_calls = 0usize;
+    let mut events = 0usize;
+
+    let err = chunker_core::merge::merge_with_member_lookup_unstable(
+        &bundle,
+        Some(&dest),
+        true,
+        None,
+        |path| {
+            lookup_calls += 1;
+            assert!(
+                lookup_calls <= max_calls,
+                "{test_name}: unexpected lookup call #{lookup_calls} for {}",
+                path.display()
+            );
+            if lookup_calls == 1 {
+                assert_eq!(path, dest);
+                if is_second_lookup {
+                    Ok(std::ffi::OsString::from("Part-0000.chk"))
+                } else {
+                    Err(injected_err())
+                }
+            } else {
+                assert_eq!(path, expected_second);
+                Err(injected_err())
+            }
+        },
+        |_| events += 1,
+    )
+    .expect_err("lookup error must fail closed");
+
+    assert_eq!(lookup_calls, max_calls);
+    assert_eq!(events, 0);
+    let expected_cause = injected_err();
+    assert_contextual_lookup_io_error(err, &dest, &expected_cause);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    for (path, expected_bytes) in &snap {
+        assert_eq!(read_bytes_via_file(path), *expected_bytes);
+    }
+    verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+    write_stderr_marker(&format!("{test_name}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_initial_lookup_raw_error_2_allows_absence() {
+    run_initial_lookup_allowed_test(
+        "test_wrapper_forced_merge_initial_lookup_raw_error_2_allows_absence",
+        718,
+        "harmless_init_raw2.bin",
+        || Err(std::io::Error::from_raw_os_error(2)),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_initial_lookup_raw_error_3_fails_closed() {
+    run_lookup_refusal_test(
+        "test_wrapper_forced_merge_initial_lookup_raw_error_3_fails_closed",
+        719,
+        "harmless_init_raw3.bin",
+        false,
+        || std::io::Error::from_raw_os_error(3),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_initial_lookup_not_found_without_raw_code_fails_closed() {
+    run_lookup_refusal_test(
+        "test_wrapper_forced_merge_initial_lookup_not_found_without_raw_code_fails_closed",
+        720,
+        "harmless_init_no_raw.bin",
+        false,
+        || {
+            std::io::Error::new(
+                ErrorKind::NotFound,
+                "synthetic initial NotFound without raw code",
+            )
+        },
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_second_lookup_raw_error_3_fails_closed() {
+    run_lookup_refusal_test(
+        "test_wrapper_forced_merge_second_lookup_raw_error_3_fails_closed",
+        721,
+        "harmless_second_raw3.bin",
+        true,
+        || std::io::Error::from_raw_os_error(3),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_second_lookup_not_found_without_raw_code_fails_closed() {
+    run_lookup_refusal_test(
+        "test_wrapper_forced_merge_second_lookup_not_found_without_raw_code_fails_closed",
+        722,
+        "harmless_second_no_raw.bin",
+        true,
+        || {
+            std::io::Error::new(
+                ErrorKind::NotFound,
+                "synthetic second NotFound without raw code",
+            )
+        },
+    );
+}
+
+#[cfg(windows)]
+fn utf16_len(s: &std::ffi::OsStr) -> usize {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().count()
+}
+
+#[cfg(windows)]
+fn to_verbatim_lp(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if s.starts_with(r"\\?\") {
+        p.to_path_buf()
+    } else {
+        PathBuf::from(format!(r"\\?\{s}"))
+    }
+}
+
+#[cfg(windows)]
+fn create_preserved_long_bundle(
+    tag: &str,
+    seed: u64,
+    min_bundle_len: usize,
+) -> (PathBuf, PathBuf, PathBuf, Vec<u8>) {
+    let preserved_root = tempfile::Builder::new()
+        .prefix(&format!("chunker_lp_{tag}_"))
+        .tempdir()
+        .expect("create preserved scratch directory")
+        .keep();
+
+    let mut parent = preserved_root.clone();
+    let seg = "seg_0123456789abcdef";
+    while utf16_len(parent.as_os_str()) + 1 + 25 < min_bundle_len {
+        parent = parent.join(seg);
+    }
+    let cur = utf16_len(parent.as_os_str());
+    let pad_len = min_bundle_len.saturating_sub(cur + 1 + 2);
+    let bundle = parent.join(format!("b_{}", "x".repeat(pad_len.max(1))));
+
+    let vparent = to_verbatim_lp(&parent);
+    std::fs::create_dir_all(&vparent).expect("create long parent dirs");
+    let src_path = vparent.join("src.bin");
+    let data = common::seeded_bytes(seed, 1024 * 1024 + 64);
+    std::fs::write(&src_path, &data).expect("write long fixture src.bin");
+    let vbundle = to_verbatim_lp(&bundle);
+    chunker_core::split_file(&src_path, &vparent, 1024 * 1024, None, |_| {})
+        .expect("split_file long fixture");
+    std::fs::rename(vparent.join("src.bin.chunks"), &vbundle).expect("rename bundle to long dir");
+
+    verify_bundle(&vbundle, None, |_| {}).expect("long fixture bundle must verify");
+    write_stderr_marker(&format!(
+        "PRESERVED_FIXTURE[{tag}]: root={} bundle={} (len={})",
+        preserved_root.display(),
+        bundle.display(),
+        utf16_len(bundle.as_os_str())
+    ));
+    (preserved_root, parent, bundle, data)
+}
+
+#[cfg(windows)]
+fn log_lp_path_metrics(tag: &str, cwd: &Path, supplied: &Path) {
+    let joined = if supplied.is_absolute() {
+        supplied.to_path_buf()
+    } else {
+        cwd.join(supplied)
+    };
+    let normalized = std::path::absolute(&joined).unwrap_or_else(|_| joined.clone());
+    write_stderr_marker(&format!(
+        "LP_METRICS[{tag}]: cwd={} (len={}) supplied={:?} (len={}) literal_joined={} (len={}) normalized_abs={} (len={})",
+        cwd.display(),
+        utf16_len(cwd.as_os_str()),
+        supplied.display(),
+        utf16_len(supplied.as_os_str()),
+        joined.display(),
+        utf16_len(joined.as_os_str()),
+        normalized.display(),
+        utf16_len(normalized.as_os_str()),
+    ));
+}
+
+#[cfg(windows)]
+fn snapshot_verbatim_bundle(bundle: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let vbundle = to_verbatim_lp(bundle);
+    ["manifest.json", "part-0000.chk", "part-0001.chk"]
+        .into_iter()
+        .map(|name| {
+            let vp = vbundle.join(name);
+            let bytes = read_bytes_via_file(&vp);
+            (vp, bytes)
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_short_absent_inside_bundle_succeeds() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_short_absent_inside_bundle_succeeds";
+    let preserved_root = tempfile::Builder::new()
+        .prefix("chunker_lp_short_absent_")
+        .tempdir()
+        .expect("create preserved short scratch dir")
+        .keep();
+    let chunk_size = 1024 * 1024usize;
+    let data = common::seeded_bytes(723, chunk_size + 64);
+    let bundle = create_bundle_on_disk(
+        &preserved_root,
+        "short_absent.bin",
+        &data,
+        chunk_size as u64,
+    );
+    let snap = snapshot_verbatim_bundle(&bundle);
+
+    let dest = bundle.join("short_absent_out.bin");
+    let cwd = std::env::current_dir().expect("get cwd");
+    log_lp_path_metrics(TEST_NAME, &cwd, &dest);
+
+    let mut events = Vec::new();
+    let returned = merge_bundle(&bundle, Some(&dest), true, None, |ev| events.push(ev))
+        .expect("short absent inside bundle must succeed");
+    assert_eq!(returned, dest);
+    assert_eq!(read_bytes_via_file(&dest), data);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].bytes_processed, chunk_size as u64);
+    assert_eq!(events[1].bytes_processed, data.len() as u64);
+    assert_eq!(
+        std::fs::symlink_metadata(make_tmp_path(&dest))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    for (vp, expected) in &snap {
+        assert_eq!(read_bytes_via_file(vp), *expected);
+    }
+    verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_long_ordinary_abs_listed_chunk_fails_closed() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_long_ordinary_abs_listed_chunk_fails_closed";
+    let cwd = std::env::current_dir().expect("get cwd");
+
+    for (idx, sp_kind) in ["case", "dot", "space", "short83"].into_iter().enumerate() {
+        let (_root, _parent, bundle, _data) =
+            create_preserved_long_bundle(&format!("abs_{sp_kind}"), 724 + idx as u64, 270);
+        let snap = snapshot_verbatim_bundle(&bundle);
+        let spelling = match sp_kind {
+            "case" => "PART-0000.CHK".to_string(),
+            "dot" => "part-0000.chk.".to_string(),
+            "space" => "part-0000.chk ".to_string(),
+            "short83" => match dir_x_short_name(&to_verbatim_lp(&bundle), "part-0000.chk") {
+                Some(sn) => sn,
+                None => {
+                    write_stderr_marker(&format!(
+                        "{TEST_NAME}[{sp_kind}]: skipped (8.3 short name unavailable on long fixture)"
+                    ));
+                    continue;
+                }
+            },
+            _ => unreachable!(),
+        };
+
+        let dest = bundle.join(&spelling);
+        log_lp_path_metrics(&format!("{TEST_NAME}[{sp_kind}]"), &cwd, &dest);
+
+        let mut events = 0usize;
+        let res = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1);
+        let err = res.expect_err(&format!(
+            "{TEST_NAME}[{sp_kind}]: long ordinary abs destination must fail closed"
+        ));
+        assert_eq!(events, 0);
+        assert_contextual_lookup_io_error(err, &dest, &std::io::Error::from_raw_os_error(3));
+        assert_eq!(
+            std::fs::symlink_metadata(to_verbatim_lp(&make_tmp_path(&dest)))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        for (vp, expected) in &snap {
+            assert_eq!(read_bytes_via_file(vp), *expected);
+        }
+        verify_bundle(&to_verbatim_lp(&bundle), None, |_| {}).expect("bundle must still verify");
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_long_ordinary_rel_and_short_rel_listed_chunk_fails_closed() {
+    const TEST_NAME: &str =
+        "test_wrapper_forced_merge_long_ordinary_rel_and_short_rel_listed_chunk_fails_closed";
+
+    if let Ok(mode) = std::env::var("CHUNKER_LP_REL_MODE") {
+        let child_cwd = PathBuf::from(std::env::var("CHUNKER_LP_CHILD_CWD").unwrap());
+        std::env::set_current_dir(&child_cwd).expect("child set_current_dir");
+        let bundle = PathBuf::from(std::env::var("CHUNKER_LP_BUNDLE").unwrap());
+        let bundle_arg = PathBuf::from(std::env::var("CHUNKER_LP_BUNDLE_ARG").unwrap());
+        let dest = PathBuf::from(std::env::var("CHUNKER_LP_DEST").unwrap());
+        let cwd = std::env::current_dir().expect("child get cwd");
+        let snap = snapshot_verbatim_bundle(&bundle);
+        log_lp_path_metrics(&mode, &cwd, &dest);
+
+        // Resolve dest's parent from the child's actual cwd and preserve the exact .tmp leaf spelling
+        // with no unresolved `.\` components in the verbatim inspection path.
+        let tmp_rel = make_tmp_path(&dest);
+        let tmp_leaf = tmp_rel.file_name().expect("tmp filename");
+        let resolved_parent = std::fs::canonicalize(cwd.join(chunker_core::safe_parent(&dest)))
+            .expect("canonicalize dest parent from child cwd");
+        let inspect_tmp_verbatim = resolved_parent.join(tmp_leaf);
+        assert!(
+            inspect_tmp_verbatim.to_string_lossy().starts_with(r"\\?\"),
+            "inspection path must be verbatim: {}",
+            inspect_tmp_verbatim.display()
+        );
+        assert!(
+            !inspect_tmp_verbatim.components().any(|c| matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )),
+            "inspection path must contain no . or .. components: {}",
+            inspect_tmp_verbatim.display()
+        );
+
+        // Prove the inspection path reads the actual .tmp location created via ordinary relative path.
+        let marker_bytes = format!("tmp-marker-{mode}-pid-{}", std::process::id()).into_bytes();
+        std::fs::write(&tmp_rel, &marker_bytes).expect("write ordinary relative .tmp marker");
+        let readback = read_bytes_via_file(&inspect_tmp_verbatim);
+        assert_eq!(readback, marker_bytes);
+        write_stderr_marker(&format!(
+            "TMP_MARKER_READBACK[{mode}]: inspect={} len={} matched=true",
+            inspect_tmp_verbatim.display(),
+            readback.len()
+        ));
+        std::fs::remove_file(&tmp_rel).expect("remove ordinary relative .tmp marker");
+        assert_eq!(
+            std::fs::symlink_metadata(&inspect_tmp_verbatim)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+
+        let mut events = 0usize;
+        let err = merge_bundle(&bundle_arg, Some(&dest), true, None, |_| events += 1).expect_err(
+            &format!("{mode}: long relative destination must fail closed"),
+        );
+        assert_eq!(events, 0);
+        assert_contextual_lookup_io_error(err, &dest, &std::io::Error::from_raw_os_error(3));
+        assert_eq!(
+            std::fs::symlink_metadata(&inspect_tmp_verbatim)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        for (vp, expected) in &snap {
+            assert_eq!(read_bytes_via_file(vp), *expected);
+        }
+        verify_bundle(&to_verbatim_lp(&bundle), None, |_| {}).expect("bundle must still verify");
+        write_stderr_marker(&format!("{TEST_NAME}[{mode}]: child completed"));
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current_exe for long rel child");
+    for (idx, (form, sp_kind)) in [
+        ("rel", "case"),
+        ("rel", "dot"),
+        ("rel", "space"),
+        ("rel", "short83"),
+        ("short_rel", "case"),
+        ("short_rel", "dot"),
+        ("short_rel", "space"),
+        ("short_rel", "short83"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mode = format!("{form}_{sp_kind}");
+        let min_len = if form == "short_rel" { 250 } else { 270 };
+        let (root, _parent, bundle, _data) =
+            create_preserved_long_bundle(&mode, 730 + idx as u64, min_len);
+        let spelling = match sp_kind {
+            "case" => "PART-0000.CHK".to_string(),
+            "dot" => "part-0000.chk.".to_string(),
+            "space" => "part-0000.chk ".to_string(),
+            "short83" => match dir_x_short_name(&to_verbatim_lp(&bundle), "part-0000.chk") {
+                Some(sn) => sn,
+                None => {
+                    write_stderr_marker(&format!(
+                        "{TEST_NAME}[{mode}]: skipped (8.3 short name unavailable)"
+                    ));
+                    continue;
+                }
+            },
+            _ => unreachable!(),
+        };
+
+        let (child_cwd, bundle_arg, dest_arg) = if form == "rel" {
+            let rel_b = bundle.strip_prefix(&root).unwrap().to_path_buf();
+            let rel_d = rel_b.join(&spelling);
+            (root.clone(), rel_b, rel_d)
+        } else {
+            (
+                bundle.clone(),
+                PathBuf::from("."),
+                PathBuf::from(".").join(&spelling),
+            )
+        };
+
+        let out = std::process::Command::new(&exe)
+            .current_dir(&root)
+            .env("CHUNKER_LP_REL_MODE", &mode)
+            .env("CHUNKER_LP_CHILD_CWD", &child_cwd)
+            .env("CHUNKER_LP_BUNDLE", &bundle)
+            .env("CHUNKER_LP_BUNDLE_ARG", &bundle_arg)
+            .env("CHUNKER_LP_DEST", &dest_arg)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .output()
+            .expect("spawn long rel child");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        eprint!("{stderr}");
+        assert!(
+            out.status.success(),
+            "child {mode} failed (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            stderr
+        );
+        let marker = format!("{TEST_NAME}[{mode}]: child completed");
+        assert!(stderr.contains(&marker), "missing marker {marker}");
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_valid_long_output_outside_bundle_succeeds() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_valid_long_output_outside_bundle_succeeds";
+    let (root, _parent, bundle, data) = create_preserved_long_bundle("long_outside_ok", 741, 270);
+    let snap = snapshot_verbatim_bundle(&bundle);
+
+    let mut outside_dir = root.join("outside_branch");
+    let seg = "out_0123456789abcdef";
+    while utf16_len(outside_dir.as_os_str()) < 265 {
+        outside_dir = outside_dir.join(seg);
+    }
+    std::fs::create_dir_all(to_verbatim_lp(&outside_dir)).expect("create long outside dir");
+    let dest = outside_dir.join("restored_long_outside.bin");
+    let cwd = std::env::current_dir().expect("get cwd");
+    log_lp_path_metrics(TEST_NAME, &cwd, &dest);
+
+    let mut events = Vec::new();
+    let returned = merge_bundle(&bundle, Some(&dest), true, None, |ev| events.push(ev))
+        .expect("valid long output outside bundle must succeed");
+    assert_eq!(returned, dest);
+    assert_eq!(read_bytes_via_file(&to_verbatim_lp(&dest)), data);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].bytes_processed, (1024 * 1024) as u64);
+    assert_eq!(events[1].bytes_processed, data.len() as u64);
+    assert_eq!(
+        std::fs::symlink_metadata(to_verbatim_lp(&make_tmp_path(&dest)))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    for (vp, expected) in &snap {
+        assert_eq!(read_bytes_via_file(vp), *expected);
+    }
+    verify_bundle(&to_verbatim_lp(&bundle), None, |_| {}).expect("bundle must still verify");
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_wrapper_forced_merge_verbatim_long_inside_bundle_behavior() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_verbatim_long_inside_bundle_behavior";
+    let (_root, _parent, bundle, data) = create_preserved_long_bundle("verbatim_long_in", 742, 270);
+    let snap = snapshot_verbatim_bundle(&bundle);
+    let cwd = std::env::current_dir().expect("get cwd");
+    let vbundle = to_verbatim_lp(&bundle);
+
+    // 1. Verbatim case variant & short name must still be refused as bundle members
+    let short_opt = dir_x_short_name(&vbundle, "part-0000.chk");
+    let mut member_spellings = vec!["PART-0000.CHK".to_string()];
+    if let Some(ref sn) = short_opt {
+        member_spellings.push(sn.clone());
+    } else {
+        write_stderr_marker(&format!(
+            "{TEST_NAME}: 8.3 short name unavailable on verbatim long fixture"
+        ));
+    }
+
+    for sp in &member_spellings {
+        let vdest = vbundle.join(sp);
+        log_lp_path_metrics(&format!("{TEST_NAME}[refuse_{sp}]"), &cwd, &vdest);
+        let mut events = 0usize;
+        let res = merge_bundle(&vbundle, Some(&vdest), true, None, |_| events += 1);
+        assert_bundle_member_refusal(res, &vdest);
+        assert_eq!(events, 0);
+        assert_eq!(
+            std::fs::symlink_metadata(make_tmp_path(&vdest))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        for (vp, expected) in &snap {
+            assert_eq!(read_bytes_via_file(vp), *expected);
+        }
+    }
+
+    // 2. Verbatim trailing-dot & trailing-space must remain allowed and create distinct entries
+    for suffix in ["part-0000.chk.", "part-0000.chk "] {
+        let vdest = vbundle.join(suffix);
+        log_lp_path_metrics(&format!("{TEST_NAME}[allow_{suffix:?}]"), &cwd, &vdest);
+        let mut events = Vec::new();
+        let returned = merge_bundle(&vbundle, Some(&vdest), true, None, |ev| events.push(ev))
+            .unwrap_or_else(|e| panic!("verbatim {suffix:?} should succeed: {e}"));
+        assert_eq!(returned, vdest);
+        assert!(directory_has_exact_entry_name(&vbundle, suffix));
+        assert_eq!(read_bytes_via_file(&vdest), data);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            std::fs::symlink_metadata(make_tmp_path(&vdest))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        for (vp, expected) in &snap {
+            assert_eq!(read_bytes_via_file(vp), *expected);
+        }
+    }
+
+    verify_bundle(&vbundle, None, |_| {}).expect("bundle must still verify");
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(not(windows))]
+fn rename_bundle_member_case(bundle: &Path, from_name: &str, to_name: &str) {
+    let from = bundle.join(from_name);
+    let to = bundle.join(to_name);
+    let tmp = bundle.join(format!("{from_name}.case_tmp"));
+    std::fs::rename(&from, &tmp).expect("rename member to temp case name");
+    std::fs::rename(&tmp, &to).expect("rename member to mixed-case name");
+    assert!(directory_has_exact_entry_name(bundle, to_name));
+    assert!(!directory_has_exact_entry_name(bundle, from_name));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn test_wrapper_forced_merge_refuses_mixed_case_stored_regular_members_on_case_insensitive_non_windows()
+ {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_refuses_mixed_case_stored_regular_members_on_case_insensitive_non_windows";
+    // Regular chunk stored as Part-0000.chk
+    {
+        let temp = common::make_temp_dir();
+        let data = common::seeded_bytes(751, 1024 * 1024 + 64);
+        let bundle = create_bundle_on_disk(temp.path(), "ci_reg_chunk.bin", &data, 1024 * 1024);
+        if !bundle_supports_case_insensitive_lookup(&bundle, TEST_NAME) {
+            return;
+        }
+        rename_bundle_member_case(&bundle, "part-0000.chk", "Part-0000.chk");
+        verify_bundle(&bundle, None, |_| {}).expect("bundle with Part-0000.chk must verify");
+
+        let stored_path = bundle.join("Part-0000.chk");
+        let stored_bytes = read_bytes_via_file(&stored_path);
+        for spelling in ["Part-0000.chk", "PART-0000.CHK"] {
+            let dest = bundle.join(spelling);
+            let mut events = 0usize;
+            let res = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1);
+            assert_bundle_member_refusal(res, &dest);
+            assert_eq!(events, 0);
+            assert_eq!(
+                std::fs::symlink_metadata(make_tmp_path(&dest))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(read_bytes_via_file(&stored_path), stored_bytes);
+            verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+        }
+    }
+
+    // Regular manifest stored as Manifest.json
+    {
+        let temp = common::make_temp_dir();
+        let data = common::seeded_bytes(752, 1024 * 1024 + 64);
+        let bundle = create_bundle_on_disk(temp.path(), "ci_reg_manifest.bin", &data, 1024 * 1024);
+        rename_bundle_member_case(&bundle, "manifest.json", "Manifest.json");
+        verify_bundle(&bundle, None, |_| {}).expect("bundle with Manifest.json must verify");
+
+        let stored_path = bundle.join("Manifest.json");
+        let stored_bytes = read_bytes_via_file(&stored_path);
+        for spelling in ["Manifest.json", "MANIFEST.JSON"] {
+            let dest = bundle.join(spelling);
+            let mut events = 0usize;
+            let res = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1);
+            assert_bundle_member_refusal(res, &dest);
+            assert_eq!(events, 0);
+            assert_eq!(
+                std::fs::symlink_metadata(make_tmp_path(&dest))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(read_bytes_via_file(&stored_path), stored_bytes);
+            verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+        }
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn test_wrapper_forced_merge_refuses_mixed_case_stored_symlink_members_on_case_insensitive_non_windows()
+ {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_refuses_mixed_case_stored_symlink_members_on_case_insensitive_non_windows";
+    // Symlink chunk stored as Part-0000.chk
+    {
+        let temp = common::make_temp_dir();
+        let data = common::seeded_bytes(753, 1024 * 1024 + 64);
+        let bundle = create_bundle_on_disk(temp.path(), "ci_sym_chunk.bin", &data, 1024 * 1024);
+        if !bundle_supports_case_insensitive_lookup(&bundle, TEST_NAME) {
+            return;
+        }
+        let chunk0_bytes = read_bytes_via_file(&bundle.join("part-0000.chk"));
+        let target = temp.path().join("real_chunk0.bin");
+        std::fs::write(&target, &chunk0_bytes).unwrap();
+        std::fs::remove_file(bundle.join("part-0000.chk")).unwrap();
+        let link_path = bundle.join("Part-0000.chk");
+        create_file_symlink(&target, &link_path).unwrap();
+        assert!(directory_has_exact_entry_name(&bundle, "Part-0000.chk"));
+        verify_bundle(&bundle, None, |_| {}).expect("symlink chunk bundle must verify");
+
+        for spelling in ["Part-0000.chk", "PART-0000.CHK"] {
+            let dest = bundle.join(spelling);
+            let mut events = 0usize;
+            let res = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1);
+            assert_bundle_member_refusal(res, &dest);
+            assert_eq!(events, 0);
+            assert!(
+                std::fs::symlink_metadata(&link_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(read_bytes_via_file(&target), chunk0_bytes);
+            assert_eq!(
+                std::fs::symlink_metadata(make_tmp_path(&dest))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+        }
+    }
+
+    // Symlink manifest stored as Manifest.json
+    {
+        let temp = common::make_temp_dir();
+        let data = common::seeded_bytes(754, 1024 * 1024 + 64);
+        let bundle = create_bundle_on_disk(temp.path(), "ci_sym_manifest.bin", &data, 1024 * 1024);
+        let manifest_bytes = read_bytes_via_file(&bundle.join("manifest.json"));
+        let target = temp.path().join("real_manifest.json");
+        std::fs::write(&target, &manifest_bytes).unwrap();
+        std::fs::remove_file(bundle.join("manifest.json")).unwrap();
+        let link_path = bundle.join("Manifest.json");
+        create_file_symlink(&target, &link_path).unwrap();
+        assert!(directory_has_exact_entry_name(&bundle, "Manifest.json"));
+        verify_bundle(&bundle, None, |_| {}).expect("symlink manifest bundle must verify");
+
+        for spelling in ["Manifest.json", "MANIFEST.JSON"] {
+            let dest = bundle.join(spelling);
+            let mut events = 0usize;
+            let res = merge_bundle(&bundle, Some(&dest), true, None, |_| events += 1);
+            assert_bundle_member_refusal(res, &dest);
+            assert_eq!(events, 0);
+            assert!(
+                std::fs::symlink_metadata(&link_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(read_bytes_via_file(&target), manifest_bytes);
+            assert_eq!(
+                std::fs::symlink_metadata(make_tmp_path(&dest))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            verify_bundle(&bundle, None, |_| {}).expect("bundle must still verify");
+        }
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn test_wrapper_forced_merge_allows_distinct_case_and_hard_link_on_case_sensitive_non_windows() {
+    const TEST_NAME: &str = "test_wrapper_forced_merge_allows_distinct_case_and_hard_link_on_case_sensitive_non_windows";
+    // Distinct-case regular entry alongside protected canonical chunk
+    {
+        let temp = common::make_temp_dir();
+        let data = common::seeded_bytes(755, 1024 * 1024 + 64);
+        let bundle = create_bundle_on_disk(temp.path(), "cs_distinct.bin", &data, 1024 * 1024);
+        let upper_chunk0 = bundle.join("PART-0000.CHK");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&upper_chunk0)
+        {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                f.write_all(b"distinct uppercase entry").unwrap();
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                write_stderr_marker(&format!(
+                    "{TEST_NAME}: skipped (directory is case-insensitive)"
+                ));
+                return;
+            }
+            Err(e) => panic!("{TEST_NAME}: unexpected probe error: {e}"),
+        }
+        let snap = snapshot_bundle_members(&bundle, 2);
+        let res = merge_bundle(&bundle, Some(&upper_chunk0), true, None, |_| {});
+        assert_forced_merge_allowed(&bundle, res, &upper_chunk0, &data, &snap);
+    }
+
+    // Separate hard-link with distinct case name referencing protected canonical chunk
+    {
+        let temp = common::make_temp_dir();
+        let data = common::seeded_bytes(756, 1024 * 1024 + 64);
+        let bundle = create_bundle_on_disk(temp.path(), "cs_hardlink.bin", &data, 1024 * 1024);
+        let snap = snapshot_bundle_members(&bundle, 2);
+        let link_upper = bundle.join("PART-0000.CHK");
+        std::fs::hard_link(bundle.join("part-0000.chk"), &link_upper)
+            .expect("create distinct-case hard link in case-sensitive directory");
+        let res = merge_bundle(&bundle, Some(&link_upper), true, None, |_| {});
+        assert_forced_merge_allowed(&bundle, res, &link_upper, &data, &snap);
+    }
+
+    write_stderr_marker(&format!("{TEST_NAME}: completed"));
 }

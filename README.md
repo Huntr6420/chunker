@@ -105,9 +105,10 @@ The first Ctrl+C requests cancellation. When the operation observes it, cleanup 
 - **Concurrent writes.** Concurrent splits into the same bundle are unsupported. Without `--force`, merge checks the destination before writing and again before renaming. If another process creates the destination after the final check, whether rename replaces it depends on the platform.
 - **Filenames.** Split requires a UTF-8 input path. Chunker rejects some names that Linux allows so bundles can be used on Windows. Examples include `notes?.txt`, reserved device names such as `CON.txt`, and names ending in a space or dot. Filesystem filename and path length limits still apply, including to the added `.chunks` and `.tmp` suffixes.
 - **Memory and empty files.** Chunk payloads are streamed using fixed 1 MiB I/O buffers. Manifest memory grows with the number of chunks. Splitting a zero-byte file creates a manifest with zero chunks and the BLAKE3 hash of empty input. Merging that bundle restores a zero-byte file.
+- **Forced-merge filename aliases.** The non-Windows bundle-member guard includes a `canonicalize` fallback for additional alias spellings. That branch has no runtime coverage from the reviewed Linux and macOS runs. On Windows, the guard permits an absent filename only when lookup returns raw OS error 2. An unused ordinary long output name inside the bundle can therefore be refused when Windows returns raw error 3.
 
 ## Verification status
 
-The reviewed Windows run passed 199 workspace tests. Linux and macOS runs, real Ctrl+C delivery, and live progress rendering in an interactive terminal remain unverified.
+Windows gates have passed. The Linux and macOS gates in [Step 4B run 46526040021](https://github.com/Huntr6420/chunker/actions/runs/46526040021), commit `52a0944`, also passed and their raw logs were reviewed. Filesystem-dependent checks can return early when their fixture is unavailable; details and the unexercised fallback are recorded in `docs/superpowers/STATUS.md`. Real Ctrl+C delivery and live progress rendering in an interactive terminal remain unverified.
 
 Compression, content-defined chunking, parallel chunk I/O, a GUI, and encryption are outside the scope of v1.
