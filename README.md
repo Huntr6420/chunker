@@ -110,6 +110,12 @@ The first Ctrl+C requests cancellation. When the operation observes it, cleanup 
 
 ## Verification status
 
-Windows gates have passed. The Linux and macOS gates in [Step 4B run 46526040021](https://github.com/Huntr6420/chunker/actions/runs/46526040021), commit `52a0944`, also passed and their raw logs were reviewed. Filesystem-dependent checks can return early when their fixture is unavailable; details and the unexercised fallback are recorded in `docs/superpowers/STATUS.md`. Real Ctrl+C delivery and live progress rendering in an interactive terminal remain unverified.
+Formatting, Clippy, and workspace tests passed on Windows, Ubuntu, and macOS with Rust 1.85.0 in [Task 11 CI](https://github.com/Huntr6420/chunker/actions/runs/46967084853) at commit `fdc96d1`. Cargo reported 278 passes on Windows, 252 on Ubuntu, and 252 on macOS. Those totals include 1, 5, and 2 tests, respectively, that returned early because the runner lacked the required filesystem capability. The reviewed logs are summarized in [the Task 11 evidence](docs/superpowers/EVIDENCE.md#task-11-ci-and-final-review-2026-12-03).
+
+Windows is the primary development platform. The opt-in 10 GiB round trip and performance benchmarks ran on Windows only. Real Ctrl+C delivery and live progress rendering in an interactive terminal remain unverified.
 
 Compression, content-defined chunking, parallel chunk I/O, a GUI, and encryption are outside the scope of v1.
+
+## License
+
+Chunker is licensed under the [GNU General Public License version 3 only](LICENSE).
