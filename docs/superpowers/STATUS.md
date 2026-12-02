@@ -7,22 +7,26 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 
 ## Current task and next three actions
 
-**Current task:** Task 10 planning (efficiency and stress validation). The last task commit is `5a60609`
-(Document manifest memory limits). Check `git status --short --branch` and `git log -5 --oneline` for live checkout state.
+**Current task:** Task 11 planning (CI and final review). Task 10 is complete at `c72850a`.
+Check `git status --short --branch` and `git log -5 --oneline` for live checkout state.
 
-1. Read [Task 10](plans/2026-11-16-chunker-implementation.md#task-10-efficiency-and-stress-validation) and confirm
-   the Windows test host, storage and available space.
-2. Present five choices for the stress fixture and benchmark method. Obtain the owner’s scope decision.
+1. Read [Task 11](plans/2026-11-16-chunker-implementation.md#task-11-ci-and-final-review) and inventory existing CI
+   workflows and the recorded coverage gaps.
+2. Present five choices for CI and final-review scope. Obtain the owner’s scope decision.
 3. Draft the Antigravity prompt after scope approval. Release it only after the owner approves the prompt.
 
 ## Current state and verification
 
-- Tasks 1–9 and the Pre-Task 10 audit are closed. This includes Step 4B and the default merge-output fix
+- Tasks 1–10 and the Pre-Task 10 audit are closed. This includes Step 4B and the default merge-output fix
   (`0b3a249`), plus the manifest-memory documentation (`5a60609`). GitHub main accepted the merge fix
   by direct fast-forward after the owner disabled the PR requirement for that push (`0ecc990`).
 - The latest Windows formatting, Clippy and workspace gate passed with 278 reported tests, including one
-  case-sensitive control that returned early. All three junction fixtures completed. Current Linux/macOS
-  workspace coverage is pending. Historical Step 4B CI is recorded separately.
+  case-sensitive control that returned early. All three junction fixtures completed. The 10 GiB stress test
+  is ignored by default and passed in the saved opt-in run. Current Linux/macOS workspace coverage is pending.
+- [Task 10 evidence](EVIDENCE.md#task-10-efficiency-and-stress-validation-2026-12-03) records the 10 GiB byte comparison,
+  all 45 Windows CLI measurements, their limits, and the harness proof. At fixed 4 GiB, peak process memory was
+  about 0.66–0.80 MiB higher at 4,096 chunks than at nine. The runs did not isolate manifest allocation. Resume
+  timing, synthetic manifests and cold-cache measurements were deferred.
 - [Archived checks, commits and mutation evidence](EVIDENCE.md) preserve the full record as of `5a60609`.
   Raw originals for the first default-output implementation mutations were not retained.
 

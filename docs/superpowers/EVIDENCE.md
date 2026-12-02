@@ -408,3 +408,114 @@ passed Windows review and reached GitHub `main` at `0b3a249`, with verification 
 
 - The non-Windows `canonicalize` fallback remains unexercised; see the Step 4B evidence above.
 - Decisions present only in chat cannot be verified from the repository.
+
+## Task 10 efficiency and stress validation (2026-12-03)
+
+- Deliverables committed at `c72850a`. Final reviewed worktree SHA-256: `core/tests/stress_round_trip_test.rs`
+  `6064541830CEE9668AE18368236BE17B195C1CA4123E925D05F2F4095099BD59` and `scripts/task10-benchmark.ps1`
+  `E06238E5DA328DD7EE7042719B1F81887F7CB3D6F3BFE8DC8F3D0571472A767D`.
+- Windows 11 Pro x64 build 26300, Rust and Cargo 1.85.0, `D:\` NTFS on CT500P3SSD8 NVMe, 4,096-byte allocation
+  units. The matrix precheck saw 157,809,909,760 bytes free and required 42,949,672,960 bytes (40 GiB).
+- The saved opt-in release run restored and streamed-compared 10,737,418,240 bytes across 21 chunks
+  in 150.66 seconds. Artifact generation and comparison were part of the correctness test, outside the
+  CLI benchmark. Codex verified the saved log and did not repeat the large run.
+- The release CLI hash was `4157B12BBA80ABB9F80F8D480E081DD16AD137D1D7B90A2A8B5F6B7A76666566`.
+  The initial matrix ran five cases with three repeats and separate timed split, verify and merge calls.
+  Method B used a fresh Windows Job Object per call. The metric is `PeakProcessMemoryUsed`. OS cache was
+  unmanaged. Throughput is payload MiB per elapsed second, including CLI work. It is specific to this host.
+- Across 1, 4 and 10 GiB at 500 MiB per chunk, peak process memory was nearly flat in these runs. At fixed
+  4 GiB, raising chunk count from 9 to 4,096 raised median peak by about 0.66–0.80 MiB across commands.
+  This is a whole-process observation. The experiment did not isolate manifest allocations or explain
+  throughput variation. Resume timing, synthetic manifests, cold-cache and Linux/macOS runs were deferred.
+- Codex matched the original evidence hashes, matched the 45 raw CSV/JSON records, and recomputed throughput
+  and medians. The original harness did not retain exact per-call arguments or stdout/stderr. Seeds match
+  the original formula by source comparison. The original matrix log did not record seed values.
+- Follow-up logs show incremental per-call evidence, a preserved exit-2 row excluded from aggregates, finite
+  timeout validation, out-of-root cleanup refusal with unchanged outside markers, and rejection of a populated
+  evidence directory. The first automatic-directory proof had blank paths. The replacement proof records two
+  distinct absolute directories and exit 0 for both runs. Codex verified all ten files in those directories.
+  The follow-ups used small fixtures. They did not rerun the matrix or stress test.
+- Codex independently ran the normal Windows gate before commit. Formatting, Clippy and tests exited 0.
+  Cargo reported 278 passes, one ignored stress test and one case-sensitive control that returned early
+  within the pass count. All three junction fixtures completed. The scoped scan returned exit 1 with no matches.
+
+### Recorded commands and evidence
+
+The smoke and matrix invocations below used the initial harness, which allowed a shared evidence directory.
+Use a fresh or empty directory per invocation with the final harness.
+
+```powershell
+cargo build --release -p cli
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/task10-benchmark.ps1 -Mode Smoke -OutputDir "C:\Users\datey\AppData\Local\Temp\task10_evidence_ce0efdba577049a38f5663a79c4e5891"
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/task10-benchmark.ps1 -Mode Matrix -OutputDir "C:\Users\datey\AppData\Local\Temp\task10_evidence_ce0efdba577049a38f5663a79c4e5891"
+cargo test --release -p chunker-core --test stress_round_trip_test -- --ignored --nocapture
+cargo fmt
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Local Temp evidence references and verified SHA-256:
+
+| Folder | File | SHA-256 |
+|---|---|---|
+| `task10_evidence_ce0efdba577049a38f5663a79c4e5891` | `smoke.log` | `D07645AC103D6FCFF60D65D7F6B4DD42F18855D7113B5B7F99D88E9545D12558` |
+| Same | `matrix.log` | `5AF880976D714FCACF482EC512E764A6E821F60107F2BC3A200B4F231F893372` |
+| Same | `raw_runs.csv` | `22C8D07C1B5EABF1E84B018AB74AA43218211F2892DC501D4A60CE4F0AE05889` |
+| Same | `raw_runs.json` | `531B97B2710E1E57C7B7CA8373CE056B23CF2B70E0BCC2F123597A864AA909E8` |
+| Same | `summary.csv` | `EA6DFF149B08C6EE6019A5D741A83A1720FCBF9D28BAE4C5E7B5F29387913B0E` |
+| Same | `gate_final.log` | `183EBCAD27A2AFF9E327498E9005E0C571CF3690DF275D546024FAFBB4AEF0C1` |
+| `task10_followup_evidence_c94ad3a48c4d435089ce2b40ad2bd7e3` | `followup_demo.log` | `BC36A4512E968BB25FBAE6CB8263290B9E21AB9055E14EADA8DB440E7E8171AC` |
+| `task10_followup_evidence_9a9594cf5f544d44aaa62aa3322349e3` | `followup_proof.log` | `2995FAEAEF45764CE6D778B9883F96DE523452EA82FD7742D30467A1B0FD340C` |
+| Same | `followup_gate.log` | `4332486960321EB05BA52FD4EBF3F589A5410AF1AD578A8449775CA3399C3AD0` |
+| `task10_autodir_proof_22a7d3977705422ba5fbb28103890f7c` | `autodir_uniqueness_proof.log` | `1F0855E1629B3324CE1FC427B73AEEFAD6409A25E6071D7C9DA56491F40F62A0` |
+
+### Original benchmark rows in execution order
+
+```csv
+"RunOrder","CaseName","InputBytes","InputGiB","ChunkMiB","ChunkCount","Repeat","Operation","ExitCode","ElapsedSeconds","ThroughputMiBs","PeakProcessMemoryBytes","PeakProcessMemoryMiB"
+"1","1GiB_500MiB","1073741824","1","500","3","1","split","0","1.514648","676.065","3948544","3.766"
+"2","1GiB_500MiB","1073741824","1","500","3","1","verify","0","0.699612","1463.668","1810432","1.727"
+"3","1GiB_500MiB","1073741824","1","500","3","1","merge","0","1.343489","762.195","1843200","1.758"
+"4","1GiB_500MiB","1073741824","1","500","3","2","split","0","1.530712","668.97","3964928","3.781"
+"5","1GiB_500MiB","1073741824","1","500","3","2","verify","0","0.673128","1521.255","1806336","1.723"
+"6","1GiB_500MiB","1073741824","1","500","3","2","merge","0","1.335313","766.862","1826816","1.742"
+"7","1GiB_500MiB","1073741824","1","500","3","3","split","0","1.560929","656.02","3944448","3.762"
+"8","1GiB_500MiB","1073741824","1","500","3","3","verify","0","0.674655","1517.812","1794048","1.711"
+"9","1GiB_500MiB","1073741824","1","500","3","3","merge","0","1.293519","791.639","1826816","1.742"
+"10","4GiB_500MiB","4294967296","4","500","9","1","split","0","5.80948","705.054","3964928","3.781"
+"11","4GiB_500MiB","4294967296","4","500","9","1","verify","0","2.66053","1539.543","1822720","1.738"
+"12","4GiB_500MiB","4294967296","4","500","9","1","merge","0","4.707137","870.168","1875968","1.789"
+"13","4GiB_500MiB","4294967296","4","500","9","2","split","0","5.7354","714.161","3948544","3.766"
+"14","4GiB_500MiB","4294967296","4","500","9","2","verify","0","2.475534","1654.593","1835008","1.75"
+"15","4GiB_500MiB","4294967296","4","500","9","2","merge","0","10.365827","395.145","1855488","1.77"
+"16","4GiB_500MiB","4294967296","4","500","9","3","split","0","15.271011","268.221","3960832","3.777"
+"17","4GiB_500MiB","4294967296","4","500","9","3","verify","0","3.498125","1170.913","1835008","1.75"
+"18","4GiB_500MiB","4294967296","4","500","9","3","merge","0","9.450299","433.425","1835008","1.75"
+"19","4GiB_16MiB","4294967296","4","16","256","1","split","0","17.306841","236.669","3985408","3.801"
+"20","4GiB_16MiB","4294967296","4","16","256","1","verify","0","4.373584","936.532","1847296","1.762"
+"21","4GiB_16MiB","4294967296","4","16","256","1","merge","0","10.641847","384.896","1880064","1.793"
+"22","4GiB_16MiB","4294967296","4","16","256","2","split","0","15.618404","262.255","3969024","3.785"
+"23","4GiB_16MiB","4294967296","4","16","256","2","verify","0","4.464526","917.455","1888256","1.801"
+"24","4GiB_16MiB","4294967296","4","16","256","2","merge","0","9.324587","439.269","1916928","1.828"
+"25","4GiB_16MiB","4294967296","4","16","256","3","split","0","17.824057","229.802","3981312","3.797"
+"26","4GiB_16MiB","4294967296","4","16","256","3","verify","0","4.58128","894.073","1847296","1.762"
+"27","4GiB_16MiB","4294967296","4","16","256","3","merge","0","16.00273","255.956","1884160","1.797"
+"28","4GiB_1MiB","4294967296","4","1","4096","1","split","0","64.96233","63.052","4653056","4.438"
+"29","4GiB_1MiB","4294967296","4","1","4096","1","verify","0","3.524052","1162.298","2662400","2.539"
+"30","4GiB_1MiB","4294967296","4","1","4096","1","merge","0","36.594405","111.93","2703360","2.578"
+"31","4GiB_1MiB","4294967296","4","1","4096","2","split","0","19.945666","205.358","4730880","4.512"
+"32","4GiB_1MiB","4294967296","4","1","4096","2","verify","0","3.475685","1178.473","2666496","2.543"
+"33","4GiB_1MiB","4294967296","4","1","4096","2","merge","0","11.099767","369.017","2691072","2.566"
+"34","4GiB_1MiB","4294967296","4","1","4096","3","split","0","37.081442","110.46","4648960","4.434"
+"35","4GiB_1MiB","4294967296","4","1","4096","3","verify","0","3.289892","1245.025","2682880","2.559"
+"36","4GiB_1MiB","4294967296","4","1","4096","3","merge","0","11.256718","363.872","2658304","2.535"
+"37","10GiB_500MiB","10737418240","10","500","21","1","split","0","56.786684","180.324","3973120","3.789"
+"38","10GiB_500MiB","10737418240","10","500","21","1","verify","0","15.562658","657.985","1835008","1.75"
+"39","10GiB_500MiB","10737418240","10","500","21","1","merge","0","100.597705","101.792","1835008","1.75"
+"40","10GiB_500MiB","10737418240","10","500","21","2","split","0","71.9656","142.29","3956736","3.773"
+"41","10GiB_500MiB","10737418240","10","500","21","2","verify","0","6.912418","1481.392","1835008","1.75"
+"42","10GiB_500MiB","10737418240","10","500","21","2","merge","0","82.779428","123.702","1871872","1.785"
+"43","10GiB_500MiB","10737418240","10","500","21","3","split","0","56.42803","181.47","3981312","3.797"
+"44","10GiB_500MiB","10737418240","10","500","21","3","verify","0","11.679518","876.749","1818624","1.734"
+"45","10GiB_500MiB","10737418240","10","500","21","3","merge","0","66.203967","154.674","1830912","1.746"
+```
