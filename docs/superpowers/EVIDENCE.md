@@ -519,3 +519,34 @@ Local Temp evidence references and verified SHA-256:
 "44","10GiB_500MiB","10737418240","10","500","21","3","verify","0","11.679518","876.749","1818624","1.734"
 "45","10GiB_500MiB","10737418240","10","500","21","3","merge","0","66.203967","154.674","1830912","1.746"
 ```
+
+## Task 11 CI and final review (2026-12-03)
+
+- [Run 46967084853](https://github.com/Huntr6420/chunker/actions/runs/46967084853) was triggered by a push to
+  `codex/task-11-ci` at `fdc96d1c7ae9abf535ed02abea73dd5ab189e68b`. All three hosted jobs passed Rust setup,
+  formatting, Clippy with warnings denied, and workspace tests. Each checkout log recorded this SHA and each version
+  check recorded `rustc 1.85.0`.
+- The owner supplied four copies of `logs_127030636790.zip`. Each copy contained all three jobs, passed the ZIP integrity
+  check, and had SHA-256 `06fb25459cf738f6d9d53d02b3a2cacc0a406984d580163e016c038a00301b55`.
+
+| Runner | Cargo-reported passes | Explicit capability skips within those passes | Failed | Ignored |
+| --- | ---: | --- | ---: | ---: |
+| Windows | 278 | 1 distinct-case control | 0 | 1 |
+| Ubuntu | 252 | 5 tests requiring case-insensitive filename lookup | 0 | 1 |
+| macOS | 252 | 2 distinct-case controls | 0 | 1 |
+
+- Windows logged `completed` and `ok` for `test_wrapper_forced_merge_refuses_junction_parent`,
+  `test_wrapper_forced_merge_allows_junction_to_different_folder`, and `test_wrapper_default_output_intermediate_link_dotdot`.
+  Ubuntu and macOS each logged `completed` and `ok` for `test_wrapper_default_output_intermediate_link_dotdot`,
+  exercising the Unix symlink case. The 10 GiB stress test was the only ignored test on each runner.
+- One macOS skip message says “on this Windows run.” The test runs across platforms and emits that text when the
+  case-sensitivity probe cannot create a distinct uppercase entry. The checkout and runner logs identify macOS.
+- The final review mapped all required `AGENTS.md` cases to existing tests. The production inspection confirmed fixed-size
+  payload reads and shared `.tmp` appending for chunks, manifests, and merged outputs. The four-directory pattern scan
+  exited 0 with 12 fixture reads and one source comment. The documented manifest-memory and filesystem limits,
+  interactive terminal and real signal coverage gaps, and the accepted Step 4B fallback gap remain open.
+- [PR #2](https://github.com/Huntr6420/chunker/pull/2) passed all three hosted jobs in
+  [run 46969027445](https://github.com/Huntr6420/chunker/actions/runs/46969027445). The owner merged it into `main`
+  at `0863a17077ce604ff37f37096ef7a83655f257b8`. The merged Git tree matched the validated branch at `fdc96d1`.
+  GitHub reports success for all three jobs in the post-merge [main push run 46970330777](https://github.com/Huntr6420/chunker/actions/runs/46970330777).
+  Fixture-level evidence above comes from the validation-branch run.
