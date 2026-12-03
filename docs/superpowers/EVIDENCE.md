@@ -469,6 +469,10 @@ Local Temp evidence references and verified SHA-256:
 | Same | `followup_gate.log` | `4332486960321EB05BA52FD4EBF3F589A5410AF1AD578A8449775CA3399C3AD0` |
 | `task10_autodir_proof_22a7d3977705422ba5fbb28103890f7c` | `autodir_uniqueness_proof.log` | `1F0855E1629B3324CE1FC427B73AEEFAD6409A25E6071D7C9DA56491F40F62A0` |
 
+The release closeout audit could not locate the original `followup_demo.log` to recheck its recorded SHA-256.
+The later harness proof, gate and automatic directory uniqueness logs were available and matched the hashes above.
+The Windows 10 GiB round-trip and benchmark results have separate saved evidence.
+
 ### Original benchmark rows in execution order
 
 ```csv

@@ -7,18 +7,23 @@ Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and
 
 ## Current task and handoff
 
-**Current task:** Task 11 (CI and final review) is complete. [PR #2](https://github.com/Huntr6420/chunker/pull/2) merged the
+**Last completed task:** Task 11 (CI and final review). [PR #2](https://github.com/Huntr6420/chunker/pull/2) merged the
 validated workflow into GitHub `main` at `0863a17`. The first [main CI run](https://github.com/Huntr6420/chunker/actions/runs/46970330777)
 passed on Windows, Ubuntu, and macOS. Task 10 is complete at `c72850a`.
 Check `git status --short --branch` and `git log -5 --oneline` for live checkout state.
 
 See the [Task 11 evidence](EVIDENCE.md#task-11-ci-and-final-review-2026-12-03) for the validation, PR, and post-merge checks.
 
-The owner chose GPL version 3 for the source-only `v0.1.0` release. A clean Windows clone at `819303d` installed
+**Release baseline:** The source-only `v0.1.0` release was published on 3 December 2026 (IST) under
+`GPL-3.0-only`. The tag points to release-prep merge commit `8701c8b` ([PR #4](https://github.com/Huntr6420/chunker/pull/4)).
+The [post-merge CI run on that exact commit](https://github.com/Huntr6420/chunker/actions/runs/46977248948)
+passed formatting, Clippy and workspace tests on Windows, Ubuntu and macOS. The macOS job completed just after
+publication. [GitHub release](https://github.com/Huntr6420/chunker/releases/tag/v0.1.0)
+
+A clean Windows clone at `819303d` installed
 successfully with `cargo install --path cli --locked` using a temporary install root, and the installed binary's
 `--help` exited 0. Cargo warned that the lockfile pins yanked `pin-project-lite` 0.2.17 through a WebAssembly
-dependency. The native CLI dependency trees inspected for Windows, Ubuntu, and macOS omit it. The owner will
-commit the release preparation changes and tag only the exact commit after all three hosted jobs pass.
+dependency. The native CLI dependency trees inspected for Windows, Ubuntu, and macOS omit it.
 
 Approved scope adds a push trigger for `main` and `codex/task-11-ci`, plus a pull request trigger targeting `main`.
 Use the pinned Cargo gate on Windows and Linux and on macOS where available. Keep the 10 GiB test opt-in and leave
