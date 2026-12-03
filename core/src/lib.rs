@@ -2,6 +2,8 @@ pub const BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
 pub const DEFAULT_CHUNK_SIZE: u64 = 500 * 1024 * 1024; // 500 MiB
 pub const MIN_CHUNK_SIZE: u64 = 1024 * 1024; // 1 MiB
 
+#[cfg(test)]
+mod download;
 pub mod error;
 pub mod fs_utils;
 pub mod guard;
