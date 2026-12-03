@@ -102,6 +102,7 @@ where
         cancel_token,
         on_progress,
         MAX_MANIFEST_BYTES,
+        clean_orphan_chunks,
     )
 }
 
@@ -116,6 +117,7 @@ fn split_with_reader_and_limit<R: Read + Seek, F>(
     cancel_token: Option<&Arc<AtomicBool>>,
     mut on_progress: F,
     manifest_limit: u64,
+    clean_empty_orphans: impl FnOnce(&Path, usize) -> Result<(), ChunkerError>,
 ) -> Result<SplitSummary, ChunkerError>
 where
     F: FnMut(ProgressEvent),
@@ -177,7 +179,7 @@ where
             return Err(ChunkerError::Cancelled);
         }
 
-        clean_orphan_chunks(&bundle_dir, 0)?;
+        clean_empty_orphans(&bundle_dir, 0)?;
 
         let manifest = Manifest {
             version: 1,
@@ -548,6 +550,70 @@ mod tests {
     }
 
     #[test]
+    fn test_zero_byte_cancellation_pre_save_check_after_orphan_cleanup() {
+        use std::sync::atomic::Ordering;
+
+        #[derive(Default)]
+        struct EmptyProbeReader {
+            read_calls: usize,
+        }
+
+        impl Read for EmptyProbeReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert_eq!(self.read_calls, 0, "expected only one empty-file probe");
+                assert_eq!(buf.len(), 1);
+                self.read_calls += 1;
+                Ok(0)
+            }
+        }
+
+        impl Seek for EmptyProbeReader {
+            fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                panic!("empty-file split must not seek");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundle_dir = dir.path().join("zero_pre_save.bin.chunks");
+        std::fs::create_dir(&bundle_dir).unwrap();
+        let orphan = bundle_dir.join("part-0099.chk");
+        std::fs::write(&orphan, b"orphan").unwrap();
+        let token = Arc::new(AtomicBool::new(false));
+        let mut reader = EmptyProbeReader::default();
+
+        let result = split_with_reader_and_limit(
+            &mut reader,
+            "zero_pre_save.bin",
+            0,
+            1024,
+            1024,
+            dir.path(),
+            Some(&token),
+            |_| panic!("empty-file split must not report progress"),
+            MAX_MANIFEST_BYTES,
+            |path, start_index| {
+                assert_eq!(path, bundle_dir);
+                assert_eq!(start_index, 0);
+                assert!(!token.load(Ordering::Relaxed));
+                assert!(orphan.is_file(), "cleanup must receive the orphan");
+                clean_orphan_chunks(path, start_index)?;
+                assert!(!orphan.exists(), "cleanup must remove the orphan");
+                token.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+
+        let error =
+            result.expect_err("cancellation after orphan cleanup must prevent manifest save");
+        assert!(matches!(error, ChunkerError::Cancelled), "{error:?}");
+        assert_eq!(error.to_string(), "Operation cancelled by user");
+        assert_eq!(reader.read_calls, 1);
+        assert!(!orphan.exists());
+        assert!(!bundle_dir.join("manifest.json").exists());
+        assert!(!bundle_dir.join("manifest.json.tmp").exists());
+    }
+
+    #[test]
     fn test_split_injected_limit_exact_round_trip_and_one_byte_over_refusal() {
         let payload: Vec<u8> = (0u8..=250).cycle().take(1250).collect();
 
@@ -597,6 +663,7 @@ mod tests {
             None,
             |_| progress_over += 1,
             exact_len - 1,
+            clean_orphan_chunks,
         );
         match err_res {
             Err(ref err @ ChunkerError::InvalidManifest(_)) => {
@@ -624,6 +691,7 @@ mod tests {
             None,
             |_| {},
             exact_len,
+            clean_orphan_chunks,
         )
         .expect("exact injected limit split must succeed");
 
