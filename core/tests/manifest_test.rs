@@ -673,3 +673,122 @@ fn test_characterization_invalid_utf8_file() {
         res
     );
 }
+
+#[test]
+fn test_real_32mib_manifest_save_and_load_boundaries() {
+    const CAP: usize = 32 * 1024 * 1024;
+    let expected_err = format!("Invalid manifest: Manifest exceeds the {CAP}-byte size limit");
+
+    // 180,000 chunks of size 1 byte lands comfortably under 32 MiB in pretty JSON.
+    let mut chunks = Vec::with_capacity(184_000);
+    let zero_chunk_hash = dummy_hash(2);
+    for i in 0..180_000 {
+        chunks.push(ChunkInfo {
+            index: i,
+            file_name: format!("part-{i:04}.chk"),
+            size_bytes: 1,
+            blake3: zero_chunk_hash.clone(),
+        });
+    }
+    let mut exact_manifest = Manifest {
+        version: 1,
+        hash_algorithm: "blake3".into(),
+        original_file: OriginalFileInfo {
+            name: "a".into(),
+            size_bytes: 180_000,
+            blake3: dummy_hash(1),
+        },
+        chunk_size_bytes: 1,
+        total_chunks: 180_000,
+        chunks,
+    };
+
+    // Tune chunk count so remaining gap to CAP is < 250 bytes, then pad original_file.name.
+    let len_at_180k = serde_json::to_vec_pretty(&exact_manifest).unwrap().len();
+    let per_chunk_bytes = {
+        let mut probe = exact_manifest.clone();
+        probe.chunks.push(ChunkInfo {
+            index: 180_000,
+            file_name: "part-180000.chk".into(),
+            size_bytes: 1,
+            blake3: zero_chunk_hash.clone(),
+        });
+        probe.total_chunks += 1;
+        probe.original_file.size_bytes += 1;
+        serde_json::to_vec_pretty(&probe).unwrap().len() - len_at_180k
+    };
+    let chunks_to_add = (CAP - len_at_180k) / per_chunk_bytes;
+    for _ in 0..chunks_to_add {
+        let idx = exact_manifest.chunks.len();
+        exact_manifest.chunks.push(ChunkInfo {
+            index: idx,
+            file_name: format!("part-{idx:04}.chk"),
+            size_bytes: 1,
+            blake3: zero_chunk_hash.clone(),
+        });
+        exact_manifest.total_chunks += 1;
+        exact_manifest.original_file.size_bytes += 1;
+    }
+    let measured_len = serde_json::to_vec_pretty(&exact_manifest).unwrap().len();
+    let pad = CAP - measured_len;
+    assert!(
+        pad <= per_chunk_bytes,
+        "unexpected large padding gap: {pad}"
+    );
+    exact_manifest.original_file.name = "a".repeat(1 + pad);
+    let exact_bytes = serde_json::to_vec_pretty(&exact_manifest).unwrap();
+    assert_eq!(exact_bytes.len(), CAP);
+
+    let mut over_manifest = exact_manifest.clone();
+    over_manifest.original_file.name.push('b');
+    let over_len = serde_json::to_vec_pretty(&over_manifest).unwrap().len();
+    assert_eq!(over_len, CAP + 1);
+
+    let dir = tempdir().unwrap();
+    let bundle_dir = dir.path().join("cap_test.chunks");
+    std::fs::create_dir_all(&bundle_dir).unwrap();
+
+    // Save at exact 32 MiB succeeds, and load_manifest accepts it.
+    let manifest_path = save_manifest_atomic(&bundle_dir, &exact_manifest)
+        .expect("exact 32 MiB manifest save must succeed");
+    assert_eq!(read_file_content(&manifest_path), exact_bytes);
+    let loaded = load_manifest(&bundle_dir).expect("exact 32 MiB manifest load must succeed");
+    assert_eq!(loaded.total_chunks, exact_manifest.total_chunks);
+    assert_eq!(loaded.original_file.name, exact_manifest.original_file.name);
+
+    // Save at 32 MiB + 1 byte fails cleanly, removes .tmp, and preserves existing manifest.json.
+    let save_over_res = save_manifest_atomic(&bundle_dir, &over_manifest);
+    match save_over_res {
+        Err(ref err @ ChunkerError::InvalidManifest(_)) => {
+            assert_eq!(err.to_string(), expected_err);
+        }
+        other => panic!("expected InvalidManifest on 32 MiB + 1 save, got {other:?}"),
+    }
+    assert!(!bundle_dir.join("manifest.json.tmp").exists());
+    assert_eq!(read_file_content(&manifest_path), exact_bytes);
+
+    // Load at 32 MiB + 1 byte fails with InvalidManifest (both pure JSON and +1 trailing whitespace).
+    let over_path = dir.path().join("over_json.json");
+    std::fs::write(
+        &over_path,
+        serde_json::to_vec_pretty(&over_manifest).unwrap(),
+    )
+    .unwrap();
+    match load_manifest(&over_path) {
+        Err(ref err @ ChunkerError::InvalidManifest(_)) => {
+            assert_eq!(err.to_string(), expected_err);
+        }
+        other => panic!("expected InvalidManifest on 32 MiB + 1 load, got {other:?}"),
+    }
+
+    let mut ws_over_bytes = exact_bytes;
+    ws_over_bytes.push(b' ');
+    let ws_over_path = dir.path().join("over_ws.json");
+    std::fs::write(&ws_over_path, &ws_over_bytes).unwrap();
+    match load_manifest(&ws_over_path) {
+        Err(ref err @ ChunkerError::InvalidManifest(_)) => {
+            assert_eq!(err.to_string(), expected_err);
+        }
+        other => panic!("expected InvalidManifest on 32 MiB + 1 trailing ws, got {other:?}"),
+    }
+}

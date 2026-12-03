@@ -7,7 +7,10 @@ use std::sync::atomic::AtomicBool;
 use crate::error::ChunkerError;
 use crate::fs_utils::{check_free_space, clean_orphan_chunks, clean_stale_tmp_files};
 use crate::guard::TmpFileGuard;
-use crate::manifest::{ChunkInfo, Manifest, OriginalFileInfo, save_manifest_atomic};
+use crate::manifest::{
+    ChunkInfo, MAX_MANIFEST_BYTES, Manifest, OriginalFileInfo, canonical_chunk_filename,
+    predict_manifest_json_size_with_limit, save_manifest_atomic_with_limit,
+};
 use crate::progress::{OperationKind, ProgressEvent};
 use crate::security::{extract_filename, make_tmp_path, validate_plain_filename};
 use crate::stream::{is_cancelled, read_retrying_unstable};
@@ -84,7 +87,35 @@ pub fn split_with_reader_unstable<R: Read + Seek, F>(
     buffer_size: usize,
     output_dir: &Path,
     cancel_token: Option<&Arc<AtomicBool>>,
+    on_progress: F,
+) -> Result<SplitSummary, ChunkerError>
+where
+    F: FnMut(ProgressEvent),
+{
+    split_with_reader_and_limit(
+        reader,
+        original_filename,
+        expected_size,
+        chunk_size,
+        buffer_size,
+        output_dir,
+        cancel_token,
+        on_progress,
+        MAX_MANIFEST_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_with_reader_and_limit<R: Read + Seek, F>(
+    reader: &mut R,
+    original_filename: &str,
+    expected_size: u64,
+    chunk_size: u64,
+    buffer_size: usize,
+    output_dir: &Path,
+    cancel_token: Option<&Arc<AtomicBool>>,
     mut on_progress: F,
+    manifest_limit: u64,
 ) -> Result<SplitSummary, ChunkerError>
 where
     F: FnMut(ProgressEvent),
@@ -105,6 +136,13 @@ where
     if is_cancelled(cancel_token) {
         return Err(ChunkerError::Cancelled);
     }
+
+    predict_manifest_json_size_with_limit(
+        original_filename,
+        expected_size,
+        chunk_size,
+        manifest_limit,
+    )?;
 
     let bundle_dir = output_dir.join(format!("{}.chunks", original_filename));
     std::fs::create_dir_all(&bundle_dir)?;
@@ -158,7 +196,7 @@ where
             return Err(ChunkerError::Cancelled);
         }
 
-        save_manifest_atomic(&bundle_dir, &manifest)?;
+        save_manifest_atomic_with_limit(&bundle_dir, &manifest, manifest_limit)?;
 
         return Ok(SplitSummary {
             bundle_path: bundle_dir,
@@ -184,7 +222,7 @@ where
             return Err(ChunkerError::Cancelled);
         }
 
-        let chunk_filename = format!("part-{:04}.chk", resume_chunk_index);
+        let chunk_filename = canonical_chunk_filename(resume_chunk_index);
         let chunk_path = bundle_dir.join(&chunk_filename);
 
         if !chunk_path.is_file() {
@@ -336,7 +374,7 @@ where
 
         while buffer_offset < bytes_read {
             if chunk_writer.is_none() {
-                let chunk_filename = format!("part-{:04}.chk", current_chunk_index);
+                let chunk_filename = canonical_chunk_filename(current_chunk_index);
                 let final_chunk_path = bundle_dir.join(&chunk_filename);
                 let tmp_chunk_path = make_tmp_path(&final_chunk_path);
 
@@ -391,7 +429,7 @@ where
                 drop(file);
 
                 let chunk_hash = chunk_hasher.finalize().to_hex().to_string();
-                let chunk_filename = format!("part-{:04}.chk", current_chunk_index);
+                let chunk_filename = canonical_chunk_filename(current_chunk_index);
                 let final_chunk_path = bundle_dir.join(&chunk_filename);
                 let tmp_chunk_path = make_tmp_path(&final_chunk_path);
 
@@ -479,10 +517,139 @@ where
         return Err(ChunkerError::Cancelled);
     }
 
-    save_manifest_atomic(&bundle_dir, &manifest)?;
+    save_manifest_atomic_with_limit(&bundle_dir, &manifest, manifest_limit)?;
 
     Ok(SplitSummary {
         bundle_path: bundle_dir,
         reused_chunks: resume_chunk_index,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::parse_manifest_with_limit;
+    use crate::merge::merge_bundle;
+    use crate::verify::verify_bundle;
+    use std::io::Cursor;
+
+    struct ZeroIoPanicReader;
+
+    impl Read for ZeroIoPanicReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            panic!("reader must not be read when preflight refuses split");
+        }
+    }
+
+    impl Seek for ZeroIoPanicReader {
+        fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            panic!("reader must not be seeked when preflight refuses split");
+        }
+    }
+
+    #[test]
+    fn test_split_injected_limit_exact_round_trip_and_one_byte_over_refusal() {
+        let payload: Vec<u8> = (0u8..=250).cycle().take(1250).collect();
+
+        // Independently construct the expected Manifest without calling split or its size predictor.
+        let ranges: &[(usize, usize, usize, &str)] = &[
+            (0, 0, 400, "part-0000.chk"),
+            (1, 400, 800, "part-0001.chk"),
+            (2, 800, 1200, "part-0002.chk"),
+            (3, 1200, 1250, "part-0003.chk"),
+        ];
+        let expected_chunks: Vec<ChunkInfo> = ranges
+            .iter()
+            .map(|&(index, start, end, file_name)| ChunkInfo {
+                index,
+                file_name: file_name.into(),
+                size_bytes: (end - start) as u64,
+                blake3: blake3::hash(&payload[start..end]).to_hex().to_string(),
+            })
+            .collect();
+        let expected_manifest = Manifest {
+            version: 1,
+            hash_algorithm: "blake3".into(),
+            original_file: OriginalFileInfo {
+                name: "injected.bin".into(),
+                size_bytes: payload.len() as u64,
+                blake3: blake3::hash(&payload).to_hex().to_string(),
+            },
+            chunk_size_bytes: 400,
+            total_chunks: 4,
+            chunks: expected_chunks,
+        };
+        let expected_json = serde_json::to_vec_pretty(&expected_manifest).unwrap();
+        let exact_len = expected_json.len() as u64;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1 byte over injected limit must fail before bundle creation or source read.
+        let mut panic_reader = ZeroIoPanicReader;
+        let mut progress_over = 0usize;
+        let err_res = split_with_reader_and_limit(
+            &mut panic_reader,
+            "injected.bin",
+            payload.len() as u64,
+            400,
+            512,
+            dir.path(),
+            None,
+            |_| progress_over += 1,
+            exact_len - 1,
+        );
+        match err_res {
+            Err(ref err @ ChunkerError::InvalidManifest(_)) => {
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "Invalid manifest: Manifest exceeds the {MAX_MANIFEST_BYTES}-byte size limit"
+                    )
+                );
+            }
+            other => panic!("expected InvalidManifest, got {other:?}"),
+        }
+        assert!(!dir.path().join("injected.bin.chunks").exists());
+        assert_eq!(progress_over, 0);
+
+        // Exact injected limit must succeed end-to-end: split -> bounded parse at exact_len -> verify -> merge.
+        let mut reader = Cursor::new(payload.clone());
+        let summary = split_with_reader_and_limit(
+            &mut reader,
+            "injected.bin",
+            payload.len() as u64,
+            400,
+            512,
+            dir.path(),
+            None,
+            |_| {},
+            exact_len,
+        )
+        .expect("exact injected limit split must succeed");
+
+        let manifest_path = summary.bundle_path.join("manifest.json");
+        let manifest_file = File::open(&manifest_path).unwrap();
+        let manifest_len = manifest_file.metadata().unwrap().len();
+        assert_eq!(manifest_len, exact_len);
+
+        let loaded = parse_manifest_with_limit(manifest_file, Some(manifest_len), exact_len)
+            .expect("parse_manifest_with_limit at exact_len should succeed");
+        assert_eq!(loaded, expected_manifest);
+
+        verify_bundle(&summary.bundle_path, None, |_| {}).expect("verify_bundle should succeed");
+
+        let merged_path = dir.path().join("merged.bin");
+        merge_bundle(
+            &summary.bundle_path,
+            Some(&merged_path),
+            false,
+            None,
+            |_| {},
+        )
+        .expect("merge_bundle should succeed");
+        let mut merged_file = File::open(&merged_path).unwrap();
+        let mut merged_bytes = Vec::new();
+        merged_file.read_to_end(&mut merged_bytes).unwrap();
+        assert_eq!(merged_bytes, payload);
+    }
 }
