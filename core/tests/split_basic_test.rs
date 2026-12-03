@@ -1567,3 +1567,175 @@ fn test_split_errors_when_regular_file_at_bundle_path() {
     assert_eq!(read_file_content(&bundle_path), blocker_bytes);
     assert_eq!(progress_count, 0);
 }
+
+struct StrictZeroIoReader;
+
+impl Read for StrictZeroIoReader {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        panic!("source reader must not be read when manifest preflight exceeds limit");
+    }
+}
+
+impl Seek for StrictZeroIoReader {
+    fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        panic!("source reader must not be seeked when manifest preflight exceeds limit");
+    }
+}
+
+#[test]
+fn test_split_preflight_refuses_oversize_manifest_on_fresh_dir() {
+    const CAP: u64 = 32 * 1024 * 1024;
+    let temp = common::make_temp_dir();
+    let expected_msg = format!("Invalid manifest: Manifest exceeds the {CAP}-byte size limit");
+
+    let mut reader = StrictZeroIoReader;
+    let mut progress_count = 0usize;
+    let res = split_with_reader_unstable(
+        &mut reader,
+        "oversize.bin",
+        250_000,
+        1,
+        1024,
+        temp.path(),
+        None,
+        |_| progress_count += 1,
+    );
+
+    match res {
+        Err(ref err @ ChunkerError::InvalidManifest(_)) => {
+            assert_eq!(err.to_string(), expected_msg);
+        }
+        other => panic!("expected InvalidManifest on oversize manifest preflight, got {other:?}"),
+    }
+
+    assert!(!temp.path().join("oversize.bin.chunks").exists());
+    assert_eq!(progress_count, 0);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BundleEntrySnapshot {
+    File(Vec<u8>),
+    Dir,
+    Other,
+}
+
+fn snapshot_bundle_dir(
+    bundle_dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, BundleEntrySnapshot> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(bundle_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ft = entry.file_type().unwrap();
+        let value = if ft.is_file() {
+            BundleEntrySnapshot::File(read_file_content(&entry.path()))
+        } else if ft.is_dir() {
+            BundleEntrySnapshot::Dir
+        } else {
+            BundleEntrySnapshot::Other
+        };
+        map.insert(name, value);
+    }
+    map
+}
+
+#[test]
+fn test_split_preflight_refuses_oversize_manifest_preserves_existing_bundle() {
+    const CAP: u64 = 32 * 1024 * 1024;
+    let temp = common::make_temp_dir();
+    let expected_msg = format!("Invalid manifest: Manifest exceeds the {CAP}-byte size limit");
+
+    // 1. Create a real, valid existing bundle through the split path and verify it.
+    let initial_payload = common::seeded_bytes(0xE115_716E, 250);
+    let mut initial_reader = Cursor::new(initial_payload.clone());
+    let summary = split_with_reader_unstable(
+        &mut initial_reader,
+        "existing.bin",
+        initial_payload.len() as u64,
+        100,
+        1024,
+        temp.path(),
+        None,
+        |_| {},
+    )
+    .expect("initial split must succeed");
+    let bundle_dir = summary.bundle_path;
+    assert_eq!(bundle_dir, temp.path().join("existing.bin.chunks"));
+    chunker_core::verify_bundle(&bundle_dir, None, |_| {})
+        .expect("initial bundle must pass verify_bundle");
+
+    // 2. Add stale manifest temp, stale chunk temp, and orphan chunk fixtures, then snapshot everything.
+    std::fs::write(bundle_dir.join("part-9999.chk"), b"preserved orphan chunk").unwrap();
+    std::fs::write(
+        bundle_dir.join("part-0000.chk.tmp"),
+        b"preserved stale chunk tmp",
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.join("manifest.json.tmp"),
+        b"preserved stale manifest tmp",
+    )
+    .unwrap();
+
+    let snapshot_before = snapshot_bundle_dir(&bundle_dir);
+
+    // 3. Oversized split attempt targeting the exact same bundle directory must fail cleanly before any I/O.
+    let mut reader = StrictZeroIoReader;
+    let mut progress_count = 0usize;
+    let res = split_with_reader_unstable(
+        &mut reader,
+        "existing.bin",
+        250_000,
+        1,
+        1024,
+        temp.path(),
+        None,
+        |_| progress_count += 1,
+    );
+
+    match res {
+        Err(ref err @ ChunkerError::InvalidManifest(_)) => {
+            assert_eq!(err.to_string(), expected_msg);
+        }
+        other => panic!("expected InvalidManifest on oversize manifest preflight, got {other:?}"),
+    }
+
+    assert_eq!(progress_count, 0);
+
+    // 4. Directory contents must be completely unchanged and the preserved bundle must still verify.
+    let snapshot_after = snapshot_bundle_dir(&bundle_dir);
+    assert_eq!(snapshot_after, snapshot_before);
+    chunker_core::verify_bundle(&bundle_dir, None, |_| {})
+        .expect("preserved bundle must still pass verify_bundle");
+}
+
+#[test]
+fn test_split_verify_merge_round_trip_through_manifest_cap() {
+    let temp = common::make_temp_dir();
+    let payload = common::seeded_bytes(0x5A17_C4A9, 12_345);
+    let mut reader = Cursor::new(payload.clone());
+
+    let summary = split_with_reader_unstable(
+        &mut reader,
+        "roundtrip.bin",
+        payload.len() as u64,
+        1000,
+        1024,
+        temp.path(),
+        None,
+        |_| {},
+    )
+    .expect("normal multi-chunk split should pass manifest cap");
+
+    let manifest = load_manifest(&summary.bundle_path).expect("load_manifest should succeed");
+    assert!(validate_manifest(&manifest).is_ok());
+    assert_eq!(manifest.total_chunks, 13);
+
+    chunker_core::verify_bundle(&summary.bundle_path, None, |_| {})
+        .expect("verify_bundle should succeed");
+
+    let merged_out = temp.path().join("merged.bin");
+    chunker_core::merge_bundle(&summary.bundle_path, Some(&merged_out), false, None, |_| {})
+        .expect("merge_bundle should succeed");
+    assert_eq!(read_file_content(&merged_out), payload);
+}
