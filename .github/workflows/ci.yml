@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
 
       - name: Verify Rust toolchain
         shell: bash
@@ -37,9 +37,9 @@ jobs:
           version_output="${version_output%$'\r'}"
           printf '%s\n' "$version_output"
           case "$version_output" in
-            "rustc 1.92.0" | "rustc 1.92.0 "*) ;;
+            "rustc 1.100.1" | "rustc 1.100.1 "*) ;;
             *)
-              echo "Expected rustc 1.92.0, got: $version_output" >&2
+              echo "Expected rustc 1.100.1, got: $version_output" >&2
               exit 1
               ;;
           esac
