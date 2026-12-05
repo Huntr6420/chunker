@@ -1,0 +1,11 @@
+[package]
+name = "chunker-gui"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[build-dependencies]
+tauri-build = "~2.8.0"
+
+[dependencies]
+tauri = "~2.13.0"
