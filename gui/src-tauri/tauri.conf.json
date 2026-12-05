@@ -7,6 +7,9 @@
   },
   "app": {
     "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost"
+    },
     "windows": [
       {
         "label": "main",
