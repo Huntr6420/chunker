@@ -1,0 +1,719 @@
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) {
+    module.exports = api;
+  }
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    root.ChunkerApp = api;
+    document.addEventListener('DOMContentLoaded', () => {
+      api.mountUi();
+    });
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  const TAB_CONFIG = {
+    split: {
+      id: 'split',
+      label: 'Split',
+      command: 'run_split',
+      actionLabel: 'Split File',
+      operation: 'Split',
+    },
+    verify: {
+      id: 'verify',
+      label: 'Verify',
+      command: 'run_verify',
+      actionLabel: 'Verify Bundle',
+      operation: 'Verify',
+    },
+    merge: {
+      id: 'merge',
+      label: 'Merge',
+      command: 'run_merge',
+      actionLabel: 'Merge File',
+      operation: 'Merge',
+    },
+  };
+
+  function parsePositiveSafeIntegerMib(raw) {
+    if (typeof raw !== 'string') {
+      return { ok: false, error: 'Invalid input: chunk size must be at least 1 MiB' };
+    }
+    const trimmed = raw.trim();
+    if (!/^[0-9]+$/.test(trimmed)) {
+      return {
+        ok: false,
+        error: 'Invalid input: chunk size must be a positive whole number of MiB',
+      };
+    }
+    if (/^0+$/.test(trimmed)) {
+      return { ok: false, error: 'Invalid input: chunk size must be at least 1 MiB' };
+    }
+    const value = Number(trimmed);
+    const normalized = trimmed.replace(/^0+/, '');
+    if (!Number.isSafeInteger(value) || value < 1 || String(value) !== normalized) {
+      return { ok: false, error: 'Invalid input: chunk size is too large' };
+    }
+    return { ok: true, value };
+  }
+
+  function formatByteCount(bytes) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
+      return '0 bytes';
+    }
+    if (bytes < 1024) {
+      return `${bytes} bytes`;
+    }
+    const mib = bytes / (1024 * 1024);
+    if (mib >= 1) {
+      return `${bytes.toLocaleString('en-US')} bytes (${mib.toFixed(2)} MiB)`;
+    }
+    const kib = bytes / 1024;
+    return `${bytes.toLocaleString('en-US')} bytes (${kib.toFixed(1)} KiB)`;
+  }
+
+  function formatMetricsFromProgress(progress) {
+    if (!progress) {
+      return {
+        chunkText: '0 / 0 chunks',
+        bytesText: '0 bytes',
+        percent: 0,
+        isFinalizing: false,
+      };
+    }
+
+    const totalChunks = progress.total_chunks || 0;
+    const chunkNumber =
+      totalChunks === 0 ? 0 : Math.min((progress.current_chunk || 0) + 1, totalChunks);
+    const totalBytes = progress.total_bytes || 0;
+    const processedBytes = progress.bytes_processed || 0;
+
+    if (totalBytes === 0) {
+      return {
+        chunkText: `${chunkNumber} / ${totalChunks} chunks`,
+        bytesText: '0 bytes',
+        percent: 0,
+        isFinalizing: processedBytes === 0,
+      };
+    }
+
+    const clamped = Math.min(processedBytes, totalBytes);
+    const percent = Math.min(100, Math.floor((clamped / totalBytes) * 100));
+    return {
+      chunkText: `${chunkNumber} / ${totalChunks} chunks`,
+      bytesText: `${formatByteCount(clamped)} / ${formatByteCount(totalBytes)}`,
+      percent,
+      isFinalizing: clamped >= totalBytes,
+    };
+  }
+
+  function deriveStatusView(state) {
+    const metrics = formatMetricsFromProgress(state.progress);
+
+    if (state.shutdownPending) {
+      if (state.phase === 'running') {
+        return {
+          badge: 'Cancelling on Close',
+          badgeClass: 'badge-cancelling',
+          chunkText: metrics.chunkText,
+          bytesText: metrics.bytesText,
+          percent: metrics.percent,
+          message: 'Waiting for active operation cleanup before closing...',
+          reuseText: '',
+          locked: true,
+          canCancel: true,
+        };
+      }
+      return {
+        badge: 'Closing',
+        badgeClass: 'badge-cancelling',
+        chunkText: metrics.chunkText,
+        bytesText: metrics.bytesText,
+        percent: metrics.percent,
+        message: state.detail || 'Shutdown in progress; new operations cannot be started.',
+        reuseText: '',
+        locked: true,
+        canCancel: false,
+      };
+    }
+
+    switch (state.phase) {
+      case 'idle':
+        return {
+          badge: 'Idle',
+          badgeClass: 'badge-idle',
+          chunkText: '0 / 0 chunks',
+          bytesText: '0 bytes',
+          percent: 0,
+          message: state.detail || 'Select an operation to begin.',
+          reuseText: '',
+          locked: false,
+          canCancel: false,
+        };
+      case 'running':
+        return {
+          badge: metrics.isFinalizing ? 'Finalizing' : state.operation || 'Running',
+          badgeClass: metrics.isFinalizing ? 'badge-finalizing' : 'badge-running',
+          chunkText: metrics.chunkText,
+          bytesText: metrics.bytesText,
+          percent: metrics.percent,
+          message: metrics.isFinalizing
+            ? 'Finalizing verification and file output...'
+            : `${state.operation || 'Operation'} in progress...`,
+          reuseText: '',
+          locked: true,
+          canCancel: true,
+        };
+      case 'success':
+        return {
+          badge: 'Completed',
+          badgeClass: 'badge-success',
+          chunkText: metrics.chunkText,
+          bytesText: metrics.bytesText,
+          percent: metrics.percent,
+          message: state.detail,
+          reuseText:
+            typeof state.reusedChunks === 'number' && state.reusedChunks > 0
+              ? `Reused chunks: ${state.reusedChunks}`
+              : '',
+          locked: false,
+          canCancel: false,
+        };
+      case 'cancelled':
+        return {
+          badge: 'Cancelled',
+          badgeClass: 'badge-error',
+          chunkText: metrics.chunkText,
+          bytesText: metrics.bytesText,
+          percent: metrics.percent,
+          message: state.detail || 'Operation cancelled.',
+          reuseText: '',
+          locked: false,
+          canCancel: false,
+        };
+      case 'error':
+      default:
+        return {
+          badge: 'Error',
+          badgeClass: 'badge-error',
+          chunkText: metrics.chunkText,
+          bytesText: metrics.bytesText,
+          percent: metrics.percent,
+          message: state.detail || 'Operation failed.',
+          reuseText: '',
+          locked: false,
+          canCancel: false,
+        };
+    }
+  }
+
+  async function executeMergeWithConsent({
+    bundlePath,
+    outputPath,
+    createProgressChannel,
+    invoke,
+    ask,
+    isShuttingDown,
+    onLockChange,
+  }) {
+    const initialBundle = bundlePath;
+    const initialOutput = outputPath && outputPath.length > 0 ? outputPath : null;
+    const setLocked = typeof onLockChange === 'function' ? onLockChange : () => {};
+    const shuttingDown = typeof isShuttingDown === 'function' ? isShuttingDown : () => false;
+
+    setLocked(true);
+    try {
+      try {
+        const result = await invoke(TAB_CONFIG.merge.command, {
+          bundlePath: initialBundle,
+          outputPath: initialOutput,
+          force: false,
+          onProgress: createProgressChannel(),
+        });
+        return { status: 'ok', result };
+      } catch (firstErr) {
+        const actionable =
+          firstErr &&
+          firstErr.code === 'DestinationAlreadyExists' &&
+          typeof firstErr.path === 'string' &&
+          firstErr.path.length > 0;
+        if (!actionable) {
+          return { status: 'error', error: firstErr };
+        }
+
+        const returnedPath = firstErr.path;
+        let confirmed;
+        try {
+          confirmed = await ask(
+            `Destination already exists:\n${returnedPath}\n\nOverwrite existing file?`,
+            {
+              title: 'Confirm Overwrite',
+              kind: 'warning',
+            },
+          );
+        } catch (askErr) {
+          if (shuttingDown()) {
+            return {
+              status: 'shutdown',
+              error: { code: 'Cancelled', message: 'Operation cancelled.', path: null },
+            };
+          }
+          return { status: 'error', error: askErr };
+        }
+
+        if (shuttingDown()) {
+          return {
+            status: 'shutdown',
+            error: { code: 'Cancelled', message: 'Operation cancelled.', path: null },
+          };
+        }
+        if (!confirmed) {
+          return { status: 'declined', error: firstErr };
+        }
+
+        try {
+          const retryResult = await invoke(TAB_CONFIG.merge.command, {
+            bundlePath: initialBundle,
+            outputPath: returnedPath,
+            force: true,
+            onProgress: createProgressChannel(),
+          });
+          return { status: 'ok', result: retryResult };
+        } catch (retryErr) {
+          return { status: 'error', error: retryErr };
+        }
+      }
+    } finally {
+      if (!shuttingDown()) {
+        setLocked(false);
+      }
+    }
+  }
+
+  function normalizeGuiError(err) {
+    if (err && typeof err.message === 'string') {
+      return err;
+    }
+    if (typeof err === 'string') {
+      return { code: 'Unknown', message: err, path: null };
+    }
+    return { code: 'Unknown', message: 'Unexpected application error.', path: null };
+  }
+
+  function mountUi(options = {}) {
+    const win = options.window !== undefined ? options.window : window;
+    const doc = options.document !== undefined ? options.document : document;
+    const tauri =
+      options.tauri !== undefined ? options.tauri : win && win.__TAURI__;
+    if (!tauri || !tauri.core || !tauri.dialog || !tauri.event) {
+      return;
+    }
+
+    const { invoke, Channel } = tauri.core;
+    const { open, save, ask } = tauri.dialog;
+    const { listen } = tauri.event;
+
+    const el = {
+      tabs: Array.from(doc.querySelectorAll('.tab-button')),
+      panels: Array.from(doc.querySelectorAll('.tab-panel')),
+      splitInput: doc.getElementById('split-input-path'),
+      splitPickInput: doc.getElementById('split-pick-input'),
+      splitOutput: doc.getElementById('split-output-dir'),
+      splitPickOutput: doc.getElementById('split-pick-output'),
+      splitClearOutput: doc.getElementById('split-clear-output'),
+      splitChunkSize: doc.getElementById('split-chunk-size'),
+      splitSubmit: doc.getElementById('split-submit'),
+      verifyBundle: doc.getElementById('verify-bundle-path'),
+      verifyPickBundle: doc.getElementById('verify-pick-bundle'),
+      verifySubmit: doc.getElementById('verify-submit'),
+      mergeBundle: doc.getElementById('merge-bundle-path'),
+      mergePickBundle: doc.getElementById('merge-pick-bundle'),
+      mergeOutput: doc.getElementById('merge-output-path'),
+      mergePickOutput: doc.getElementById('merge-pick-output'),
+      mergeClearOutput: doc.getElementById('merge-clear-output'),
+      mergeSubmit: doc.getElementById('merge-submit'),
+      statusBadge: doc.getElementById('status-badge'),
+      cancelButton: doc.getElementById('cancel-button'),
+      statusChunks: doc.getElementById('status-chunks'),
+      statusBytes: doc.getElementById('status-bytes'),
+      statusProgress: doc.getElementById('status-progress'),
+      statusMessage: doc.getElementById('status-message'),
+      statusReuse: doc.getElementById('status-reuse'),
+    };
+
+    const formInputs = [
+      el.splitInput,
+      el.splitPickInput,
+      el.splitOutput,
+      el.splitPickOutput,
+      el.splitClearOutput,
+      el.splitChunkSize,
+      el.splitSubmit,
+      el.verifyBundle,
+      el.verifyPickBundle,
+      el.verifySubmit,
+      el.mergeBundle,
+      el.mergePickBundle,
+      el.mergeOutput,
+      el.mergePickOutput,
+      el.mergeClearOutput,
+      el.mergeSubmit,
+      ...el.tabs,
+    ];
+
+    const statusState = {
+      phase: 'idle',
+      operation: 'Split',
+      progress: null,
+      shutdownPending: false,
+      detail: '',
+      reusedChunks: 0,
+    };
+    let operationGeneration = 0;
+
+    function renderStatus() {
+      const view = deriveStatusView(statusState);
+      el.statusBadge.textContent = view.badge;
+      el.statusBadge.className = `badge ${view.badgeClass}`;
+      el.statusChunks.textContent = view.chunkText;
+      el.statusBytes.textContent = view.bytesText;
+      el.statusProgress.value = view.percent;
+      el.statusMessage.textContent = view.message;
+
+      if (view.reuseText) {
+        el.statusReuse.textContent = view.reuseText;
+        el.statusReuse.hidden = false;
+      } else {
+        el.statusReuse.textContent = '';
+        el.statusReuse.hidden = true;
+      }
+
+      for (const control of formInputs) {
+        control.disabled = view.locked;
+      }
+      el.cancelButton.disabled = !view.canCancel;
+    }
+
+    function setActiveTab(tabId) {
+      if (statusState.phase === 'running' || statusState.shutdownPending) {
+        return;
+      }
+      for (const tab of el.tabs) {
+        const selected = tab.dataset.tab === tabId;
+        tab.classList.toggle('is-active', selected);
+        tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+      }
+      for (const panel of el.panels) {
+        panel.hidden = panel.dataset.panel !== tabId;
+      }
+    }
+
+    function makeProgressChannel() {
+      const channel = new Channel();
+      channel.onmessage = (payload) => {
+        statusState.progress = payload;
+        renderStatus();
+      };
+      return channel;
+    }
+
+    function applyCommandError(rawErr) {
+      const err = normalizeGuiError(rawErr);
+      statusState.reusedChunks = 0;
+      if (statusState.shutdownPending && err.code === 'Cancelled') {
+        statusState.phase = 'cancelled';
+        statusState.detail = 'Shutdown in progress; operation cancelled.';
+      } else if (err.code === 'Cancelled') {
+        statusState.phase = 'cancelled';
+        statusState.detail = err.message;
+      } else {
+        statusState.phase = 'error';
+        statusState.detail = err.message;
+      }
+      renderStatus();
+    }
+
+    async function handlePicker(invokePicker, applyValue) {
+      if (statusState.phase === 'running' || statusState.shutdownPending) {
+        return;
+      }
+      const capturedGeneration = operationGeneration;
+      try {
+        const selected = await invokePicker();
+        if (
+          capturedGeneration !== operationGeneration ||
+          statusState.phase === 'running' ||
+          statusState.shutdownPending
+        ) {
+          return;
+        }
+        if (typeof selected === 'string') {
+          applyValue(selected);
+        }
+      } catch (err) {
+        if (
+          capturedGeneration !== operationGeneration ||
+          statusState.phase === 'running' ||
+          statusState.shutdownPending
+        ) {
+          return;
+        }
+        statusState.progress = null;
+        applyCommandError(err);
+      }
+    }
+
+    for (const tab of el.tabs) {
+      tab.addEventListener('click', () => setActiveTab(tab.dataset.tab));
+    }
+
+    el.splitPickInput.addEventListener('click', () =>
+      handlePicker(
+        () => open({ directory: false, multiple: false, title: 'Select File to Split' }),
+        (selected) => {
+          el.splitInput.value = selected;
+        },
+      ),
+    );
+
+    el.splitPickOutput.addEventListener('click', () =>
+      handlePicker(
+        () =>
+          open({
+            directory: true,
+            multiple: false,
+            title: 'Select Output Folder',
+          }),
+        (selected) => {
+          el.splitOutput.value = selected;
+        },
+      ),
+    );
+
+    el.splitClearOutput.addEventListener('click', () => {
+      if (statusState.phase === 'running' || statusState.shutdownPending) {
+        return;
+      }
+      el.splitOutput.value = '';
+    });
+
+    el.verifyPickBundle.addEventListener('click', () =>
+      handlePicker(
+        () =>
+          open({
+            directory: true,
+            multiple: false,
+            title: 'Select Bundle Folder',
+          }),
+        (selected) => {
+          el.verifyBundle.value = selected;
+        },
+      ),
+    );
+
+    el.mergePickBundle.addEventListener('click', () =>
+      handlePicker(
+        () =>
+          open({
+            directory: true,
+            multiple: false,
+            title: 'Select Bundle Folder',
+          }),
+        (selected) => {
+          el.mergeBundle.value = selected;
+        },
+      ),
+    );
+
+    el.mergePickOutput.addEventListener('click', () =>
+      handlePicker(
+        () => save({ title: 'Select Output File' }),
+        (selected) => {
+          el.mergeOutput.value = selected;
+        },
+      ),
+    );
+
+    el.mergeClearOutput.addEventListener('click', () => {
+      if (statusState.phase === 'running' || statusState.shutdownPending) {
+        return;
+      }
+      el.mergeOutput.value = '';
+    });
+
+    el.cancelButton.addEventListener('click', async () => {
+      try {
+        await invoke('cancel_operation');
+      } catch (_ignored) {
+        // cancel_operation returns Ok even when idle; ignore transport errors if closing.
+      }
+    });
+
+    el.splitSubmit.addEventListener('click', async () => {
+      if (statusState.shutdownPending || statusState.phase === 'running') {
+        return;
+      }
+      const inputPath = el.splitInput.value;
+      if (!inputPath) {
+        statusState.phase = 'error';
+        statusState.progress = null;
+        statusState.reusedChunks = 0;
+        statusState.detail = 'Invalid input: please choose an input file to split.';
+        renderStatus();
+        return;
+      }
+      const parsedMib = parsePositiveSafeIntegerMib(el.splitChunkSize.value);
+      if (!parsedMib.ok) {
+        statusState.phase = 'error';
+        statusState.progress = null;
+        statusState.reusedChunks = 0;
+        statusState.detail = parsedMib.error;
+        renderStatus();
+        return;
+      }
+
+      const rawOutputDir = el.splitOutput.value;
+      const outputDir = rawOutputDir.length > 0 ? rawOutputDir : null;
+
+      operationGeneration += 1;
+      statusState.phase = 'running';
+      statusState.operation = TAB_CONFIG.split.operation;
+      statusState.progress = null;
+      statusState.detail = '';
+      statusState.reusedChunks = 0;
+      renderStatus();
+
+      try {
+        const res = await invoke(TAB_CONFIG.split.command, {
+          inputPath,
+          outputDir,
+          chunkSizeMib: parsedMib.value,
+          onProgress: makeProgressChannel(),
+        });
+        statusState.phase = 'success';
+        statusState.detail = `Created bundle: ${res.bundle_path}`;
+        statusState.reusedChunks = res.reused_chunks || 0;
+        renderStatus();
+      } catch (err) {
+        applyCommandError(err);
+      }
+    });
+
+    el.verifySubmit.addEventListener('click', async () => {
+      if (statusState.shutdownPending || statusState.phase === 'running') {
+        return;
+      }
+      const bundlePath = el.verifyBundle.value;
+      if (!bundlePath) {
+        statusState.phase = 'error';
+        statusState.progress = null;
+        statusState.reusedChunks = 0;
+        statusState.detail = 'Invalid input: please choose a bundle folder to verify.';
+        renderStatus();
+        return;
+      }
+
+      operationGeneration += 1;
+      statusState.phase = 'running';
+      statusState.operation = TAB_CONFIG.verify.operation;
+      statusState.progress = null;
+      statusState.detail = '';
+      statusState.reusedChunks = 0;
+      renderStatus();
+
+      try {
+        const res = await invoke(TAB_CONFIG.verify.command, {
+          bundlePath,
+          onProgress: makeProgressChannel(),
+        });
+        statusState.phase = 'success';
+        statusState.detail = `Verified bundle: ${res.bundle_path}`;
+        renderStatus();
+      } catch (err) {
+        applyCommandError(err);
+      }
+    });
+
+    el.mergeSubmit.addEventListener('click', async () => {
+      if (statusState.shutdownPending || statusState.phase === 'running') {
+        return;
+      }
+      const bundlePath = el.mergeBundle.value;
+      if (!bundlePath) {
+        statusState.phase = 'error';
+        statusState.progress = null;
+        statusState.reusedChunks = 0;
+        statusState.detail = 'Invalid input: please choose a bundle folder to merge.';
+        renderStatus();
+        return;
+      }
+
+      const rawOutputPath = el.mergeOutput.value;
+      const outputPath = rawOutputPath.length > 0 ? rawOutputPath : null;
+
+      operationGeneration += 1;
+      statusState.phase = 'running';
+      statusState.operation = TAB_CONFIG.merge.operation;
+      statusState.progress = null;
+      statusState.detail = '';
+      statusState.reusedChunks = 0;
+      renderStatus();
+
+      const outcome = await executeMergeWithConsent({
+        bundlePath,
+        outputPath,
+        createProgressChannel: makeProgressChannel,
+        invoke,
+        ask,
+        isShuttingDown: () => statusState.shutdownPending,
+        onLockChange: () => renderStatus(),
+      });
+
+      if (outcome.status === 'ok') {
+        statusState.phase = 'success';
+        statusState.detail = `Merged file: ${outcome.result.destination_path}`;
+        renderStatus();
+      } else if (outcome.status === 'shutdown') {
+        statusState.phase = 'cancelled';
+        statusState.detail = 'Shutdown in progress; operation cancelled.';
+        renderStatus();
+      } else {
+        applyCommandError(outcome.error);
+      }
+    });
+
+    let mounted = true;
+    let unlistenShutdown = null;
+    listen('cancelling-on-close', () => {
+      statusState.shutdownPending = true;
+      renderStatus();
+    }).then((unlisten) => {
+      if (!mounted) {
+        unlisten();
+      } else {
+        unlistenShutdown = unlisten;
+      }
+    });
+
+    if (win && typeof win.addEventListener === 'function') {
+      win.addEventListener('pagehide', () => {
+        mounted = false;
+        if (typeof unlistenShutdown === 'function') {
+          unlistenShutdown();
+          unlistenShutdown = null;
+        }
+      });
+    }
+
+    renderStatus();
+  }
+
+  return {
+    TAB_CONFIG,
+    parsePositiveSafeIntegerMib,
+    executeMergeWithConsent,
+    deriveStatusView,
+    mountUi,
+  };
+});
