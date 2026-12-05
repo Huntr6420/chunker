@@ -140,7 +140,7 @@ and small chunk sizes; never require huge files.
 
 ### CLI output and tests
 
-- See [Task 8 CLI handoff](docs/superpowers/STATUS.md#task-8-cli-handoff) for the
+- See [Task 8 CLI handoff](docs/superpowers/EVIDENCE.md#task-8-cli-handoff) for the
   approved messages, exit codes and resume fixture.
 - Write CLI result lines to stdout and errors to stderr using `writeln!` on
   the appropriate handle. Handle the write result. Show progress only when
