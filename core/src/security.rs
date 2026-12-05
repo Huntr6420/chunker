@@ -78,8 +78,7 @@ pub fn extract_filename(input_path: &Path) -> Result<String, ChunkerError> {
 
     let last = s
         .split(['/', '\\'])
-        .filter(|part| !part.is_empty())
-        .last()
+        .rfind(|part| !part.is_empty())
         .ok_or_else(|| {
             ChunkerError::InvalidFilename("Path does not contain a valid filename".into())
         })?;
