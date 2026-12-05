@@ -2,16 +2,16 @@
 Read AGENTS.md and docs/superpowers/STATUS.md. Then run git log --oneline -5 and git status. Tell me the current task, what is verified, and the next three actions. Do not write anything until I confirm.
 -->
 
-# Chunker status
+# Chunker verification evidence
 
-## Last updated
+## Snapshot from 3 December 2026
 
 2026-12-03. Pre-Task 10 audit Steps 1, 2, 3 and 4A are complete at `81add65`, `eb5952c`, `38c24d4` and `b3e6409`.
 Step 4B passed review and verification with an accepted fallback coverage gap. PR #1 merged `80ad2dd` and its notes
 (`28622e6`) at `0efaaff`, where local `main` and `origin/main` agree. The default merge-output correction
 passed Windows review and reached GitHub `main` at `0b3a249`, with verification notes at `3ddcdc6`.
 
-## Current state
+## Early task closeouts
 
 - Task 1 (workspace, toolchain, dependencies) `cc4c173`. Task 2 `d2000f5`, plus filename tests `68ed3ed`.
 - Task 3 (manifest validation, atomic writes) `c0710eb`. Task 4a (streaming, test helpers) `63045af`.
@@ -169,8 +169,8 @@ passed Windows review and reached GitHub `main` at `0b3a249`, with verification 
   - `step4b_spike_183ea84b75fc413ca478859debb059ed/step4b-spike.log` — `7DAE8EB3B2C0474C98A4226E1627B486B5DC519AC0791BB4EF8019771144C4D1`
 - Separate default-output bug on Windows with the original moved aside: `merge .` from the bundle restored inside it.
   `merge ..` from its child restored inside the child. Both exited 0 and should restore beside the bundle.
-- For v1, document huge-manifest memory use and the absence of an explicit manifest-size cap. Approved scope:
-  documentation only.
+- At this stage, the owner approved documenting uncapped manifest memory use. The later
+  [manifest size cap](#manifest-size-cap-pr-6) superseded that limit on `main`.
 
 ## Step 4B cross-platform evidence (2026-12-02)
 
@@ -267,6 +267,7 @@ passed Windows review and reached GitHub `main` at `0b3a249`, with verification 
   - `portability_fix_56f2118c7880492aa3e1c4bfc8fba80a/portability_fix.log` — `78EFECDAB8F412DA57939E5722569FD4B1BDD515D92F9E7A2E682D76D5AB1936`
 - On 2026-12-03 the owner reported disabling the PR requirement and authorized a direct push. GitHub `main`
   accepted the fast-forward from `0efaaff` to `3ddcdc6`, including the fix at `0b3a249`.
+  Commit `0ecc990` records the direct integration.
 
 ## Post-core product direction (2026-11-26)
 
@@ -381,9 +382,9 @@ passed Windows review and reached GitHub `main` at `0b3a249`, with verification 
 - Windows compatibility rejects some legal Linux filename characters. Filesystem name-length limits apply (plan Task 9).
 - No-force merge has a small final existence-check-to-rename race (plan Tasks 7 and 9). Task 7’s rename note
   only says replacement is platform-dependent.
-- Chunk payload I/O buffers are fixed (spec rev 2 §2). `load_manifest` parses buffered JSON into an in-memory
-  `Manifest` before validation. With no explicit manifest file-size cap, many chunk records or unusually large
-  field values can consume substantial memory during parsing. README records this v1 limit.
+- At Task 9, chunk payload buffers were fixed and `load_manifest` parsed the manifest into memory without
+  a file-size cap. [PR #6](#manifest-size-cap-pr-6) later capped the JSON on `main`. Parsed records still
+  occupy memory.
 - Non-UTF-8 paths are rejected.
 - `load_manifest` treats any existing file as a manifest. Pass a directory for nonempty `verify_bundle` inputs
   because it joins chunk names onto the original argument.
@@ -397,7 +398,11 @@ passed Windows review and reached GitHub `main` at `0b3a249`, with verification 
 
 - Consider `rfind` in `extract_filename` and a shared helper for repeated `part-{:04}.chk`.
 - Verification lacks a Windows symlink test.
-- Add Linux/macOS CI (plan Task 11) and `.gitattributes` with `* text=auto eol=lf`.
+- Interactive progress rendering, real signal delivery and handler-install failure, closed stdout
+  and bundle preservation after stdout failure, and all three surplus-counter overflow paths lack direct coverage.
+- Watcher-thread timing remains relevant to older tests. The zero-byte case was stabilized in [PR #8](#zero-byte-split-cancellation-stabilization-pr-8).
+- Later cleanup ideas include shared test file-reading helpers, a shared occupied-temp diagnostic, and
+  `.gitattributes` with `* text=auto eol=lf`. [Task 11](#task-11-ci-and-final-review-2026-12-03) added Linux and macOS CI.
 
 ## Future (not in v1)
 
@@ -554,3 +559,90 @@ The Windows 10 GiB round-trip and benchmark results have separate saved evidence
   at `0863a17077ce604ff37f37096ef7a83655f257b8`. The merged Git tree matched the validated branch at `fdc96d1`.
   GitHub reports success for all three jobs in the post-merge [main push run 46970330777](https://github.com/Huntr6420/chunker/actions/runs/46970330777).
   Fixture-level evidence above comes from the validation-branch run.
+- The workflow uses `actions/checkout@v6` and workflow-level `contents: read`. The approved triggers were
+  pushes to `main` and the Task 11 branch, and PRs targeting `main`. The pinned multi-platform Cargo gate
+  kept the 10 GiB test opt-in and recorded filesystem capability skips.
+
+## Step 5 recovery integration (2026-12-03)
+
+- The owner opened [PR #5](https://github.com/Huntr6420/chunker/pull/5) from `step5-local-recovery` at
+  `9d85befc9704ef4c6ea7f9089bef04260e1d2ddf`. The PR changes only `core/src/lib.rs`,
+  `core/src/recovery.rs`, and `core/tests/recovery_test.rs`. Both new files matched the reviewed bytes.
+  The committed `lib.rs` matched after normalizing CRLF to LF.
+- [Run 47102537018](https://github.com/Huntr6420/chunker/actions/runs/47102537018) completed successfully on
+  Windows, Ubuntu, and macOS for that PR head. Codex downloaded the run's log archive and read the
+  workspace test step for each job. Local archive `logs_127386187792.zip` in Downloads has SHA-256
+  `18ECE154BBFF59FE352FDA9EE8A7F74973E1DA220D8A36A9A9176742B5CBEC0C`.
+
+| Hosted job | Cargo-reported passes | Existing capability skips within passes | Step 5 recovery tests | Recovery case branch |
+| --- | ---: | ---: | --- | --- |
+| Windows | 303 | 1 | 25 passed, 0 skipped | Case-insensitive |
+| Ubuntu | 277 | 5 | 25 passed, 0 skipped | Case-sensitive |
+| macOS | 277 | 2 | 25 passed, 0 skipped | Case-insensitive |
+
+- The non-regular-entry recovery fixture completed on all three platforms. The 10 GiB test was the only
+  ignored test on each runner. The skips were existing merge fixtures. One macOS skip message refers to
+  Windows, as in Task 11. The job and runner information identify macOS.
+- The three supplied copies of `logs_127386187792.zip` passed archive integrity checks and matched
+  byte for byte. They all hold the PR run, so the copies do not add independent runs.
+- The owner merged PR #5 into `main` at `57f9f2cb32560ff02e4a488e313ef82266e9ec3e`. Its tree
+  `8e76f924c5194f0b15a5e4f56a746f24ca8bb50c` matches the PR CI checkout at
+  `34f8d8d953f9681cddbd935307c28eda2ed78a39`.
+- The [post-merge run 47103386318](https://github.com/Huntr6420/chunker/actions/runs/47103386318) passed on
+  Windows, Ubuntu, and macOS at `57f9f2c`. The detailed test counts above are from the PR log archive.
+
+The local Step 5 review used an isolated checkout based on `e9f66c1`. Codex and Claude signed off after
+the Windows gate reported 303 passes, including 25 recovery tests and one existing capability skip.
+The 10 GiB stress test was ignored. All 15 guard mutations and seven diagnostic mutations failed at
+their intended assertions. The scratch source matched the baseline before the diagnostic mutations
+and after each restore.
+
+| Step 5 item | SHA-256 |
+| --- | --- |
+| Recovery source baseline | `38EC22D21BFF7BBA23E49E7BBB506AB9066331915693FA432F7109462D60016D` |
+| Saved Windows gate | `340122C8D03D22A625BF5A431B8FB1C244C2CC50C04A965DBF74105F4503E3E3` |
+| Guard mutation log | `A97926B31B19A9060143C5E8927E26C5C52390CBDB75922C98A3DAE80544C6DA` |
+| Diagnostic mutation log | `B1AB331107FB6050F40560FFA7912044BF003CB8B722584D3998D28CCDFDFF01` |
+| Companion baseline audit | `990E7B9CF738DAE8F5E88EEE32C4C59306CF406DFC18446DB7184B7AEA35F70E` |
+
+Step 5 exercised recovery between two local folders. The six approved unstable hidden exports were
+`recover_with_io_unstable`, `RecoverySummary`, `RecoveryDestination`, `RecoveryReadHandle`,
+`RecoveryWriteHandle`, and `RealRecoveryDestination`. Recovery validates individual chunks.
+Verify and merge check whole-bundle integrity. See the [Step 5 plan](plans/storage-recovery-step-5.md).
+
+## v0.1.0 release closeout
+
+The [source release](https://github.com/Huntr6420/chunker/releases/tag/v0.1.0) was published on 3 December
+2026 (IST) under `GPL-3.0-only`. The tag points to `8701c8b`, the merge of
+[PR #4](https://github.com/Huntr6420/chunker/pull/4). The [post-merge run](https://github.com/Huntr6420/chunker/actions/runs/46977248948)
+passed formatting, Clippy, and workspace tests on all three platforms. The macOS job finished just after publication.
+A clean Windows clone at `819303d` passed `cargo install --path cli --locked` using a temporary install root.
+The installed binary's `--help` exited 0. Cargo warned about yanked `pin-project-lite` 0.2.17 through a
+WebAssembly dependency. The inspected native CLI trees for Windows, Ubuntu, and macOS omitted it.
+
+## Manifest size cap (PR #6)
+
+Codex and OpenCode signed off on the corrected candidate. The owner merged
+[PR #6](https://github.com/Huntr6420/chunker/pull/6) at `9e1be92`, with the same tree as reviewed head `ed7adeb`.
+Load, split preflight, and atomic save share the 32 MiB JSON limit and size diagnostic. Windows, Ubuntu, and
+macOS passed PR CI and [post-merge CI](https://github.com/Huntr6420/chunker/actions/runs/47179441413).
+The Windows gate reported 317 passes, including one capability skip, and one ignored stress test.
+All 13 mutation replays recorded one intended failure and a matching restore hash.
+
+## Simulated-source download (PR #7)
+
+The owner merged [PR #7](https://github.com/Huntr6420/chunker/pull/7) at `2cae2a5`, with the same tree as
+reviewed head `3fcf9d2`. The prototype compiles only in core tests. All three platforms passed PR CI.
+[Post-merge CI](https://github.com/Huntr6420/chunker/actions/runs/47192186116) passed on Windows and Ubuntu.
+On macOS all 13 prototype tests and all 79 merge tests passed. The existing zero-byte split cancellation
+test failed because the watcher could set the token after the final cancellation check.
+The local Windows gate reported 330 passes, including all 13 prototype tests and one capability skip,
+and one ignored stress test. All seven mutation replays matched the corrected file's restore hash.
+
+## Zero-byte split cancellation stabilization (PR #8)
+
+The owner merged [PR #8](https://github.com/Huntr6420/chunker/pull/8) at `4cd657a`, with the same tree as
+reviewed head `3d4b742`. The replacement test sets cancellation after real orphan cleanup without a
+watcher thread. The exact test caught a temporary bypass of the final cancellation check, and the restored
+SHA-256 matched. The Windows gate passed. Windows, Ubuntu, and macOS also passed PR CI and
+[post-merge CI](https://github.com/Huntr6420/chunker/actions/runs/47198637210).
