@@ -1,3 +1,5 @@
+mod http;
+
 use std::io::{self, Read};
 use std::path::Path;
 
