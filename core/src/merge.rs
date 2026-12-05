@@ -153,7 +153,7 @@ mod win_lookup {
                     let name: Vec<u16> = "part-0000.chk\0".encode_utf16().collect();
                     // SAFETY: `data_ptr` points to zeroed `Win32FindDataW` in `find_stored_entry_name_with`.
                     unsafe {
-                        (*data_ptr).c_file_name[..name.len()].copy_from_slice(&name);
+                        (&mut (*data_ptr).c_file_name)[..name.len()].copy_from_slice(&name);
                     }
                     42
                 },
