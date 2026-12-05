@@ -12,7 +12,7 @@ chunker merge archive.iso.chunks --output restored.iso
 
 ## Build and install
 
-Run `cargo build --release` from the repository root. Both crates require Rust 1.85 or newer and use edition 2024. The repository selects Rust 1.85.0 in `rust-toolchain.toml`. With Cargo’s default target directory, the executable is `target\release\chunker.exe` on Windows and `target/release/chunker` on Linux and macOS.
+Run `cargo build --release` from the repository root. Both crates require Rust 1.85 or newer and use edition 2024. The repository selects Rust 1.92.0 in `rust-toolchain.toml`. With Cargo’s default target directory, the executable is `target\release\chunker.exe` on Windows and `target/release/chunker` on Linux and macOS.
 
 To run `chunker` by name from other folders, use `cargo install --path cli --locked` from the repository root and ensure Cargo’s binary directory is on your `PATH`.
 
