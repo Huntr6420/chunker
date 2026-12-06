@@ -350,23 +350,44 @@
       tabs: Array.from(doc.querySelectorAll('.tab-button')),
       panels: Array.from(doc.querySelectorAll('.tab-panel')),
       splitInput: doc.getElementById('split-input-path'),
+      splitSourceTitle: doc.getElementById('split-source-title'),
+      splitSourceMeta: doc.getElementById('split-source-meta'),
       splitPickInput: doc.getElementById('split-pick-input'),
+      splitPickInputLabel: doc.getElementById('split-pick-input-label'),
+      splitClearInput: doc.getElementById('split-clear-input'),
       splitOutput: doc.getElementById('split-output-dir'),
       splitPickOutput: doc.getElementById('split-pick-output'),
       splitClearOutput: doc.getElementById('split-clear-output'),
       splitChunkSize: doc.getElementById('split-chunk-size'),
       splitSubmit: doc.getElementById('split-submit'),
       verifyBundle: doc.getElementById('verify-bundle-path'),
+      verifyBundleTitle: doc.getElementById('verify-bundle-title'),
+      verifyBundleMeta: doc.getElementById('verify-bundle-meta'),
       verifyPickBundle: doc.getElementById('verify-pick-bundle'),
+      verifyPickBundleLabel: doc.getElementById('verify-pick-bundle-label'),
+      verifyClearBundle: doc.getElementById('verify-clear-bundle'),
       verifySubmit: doc.getElementById('verify-submit'),
       mergeBundle: doc.getElementById('merge-bundle-path'),
+      mergeBundleTitle: doc.getElementById('merge-bundle-title'),
+      mergeBundleMeta: doc.getElementById('merge-bundle-meta'),
       mergePickBundle: doc.getElementById('merge-pick-bundle'),
+      mergePickBundleLabel: doc.getElementById('merge-pick-bundle-label'),
+      mergeClearBundle: doc.getElementById('merge-clear-bundle'),
       mergeOutput: doc.getElementById('merge-output-path'),
       mergePickOutput: doc.getElementById('merge-pick-output'),
       mergeClearOutput: doc.getElementById('merge-clear-output'),
       mergeSubmit: doc.getElementById('merge-submit'),
       statusPanel: doc.getElementById('status-panel'),
       statusBadge: doc.getElementById('status-badge'),
+      statusBlocks: Array.from(doc.querySelectorAll('.studio-block')),
+      statusResult:
+        doc.getElementById('status-result') ||
+        Array.from(doc.querySelectorAll('.studio-result'))[0] ||
+        null,
+      statusActions:
+        doc.getElementById('status-actions') ||
+        Array.from(doc.querySelectorAll('.studio-status-actions'))[0] ||
+        null,
       cancelButton: doc.getElementById('cancel-button'),
       statusChunks: doc.getElementById('status-chunks'),
       statusBytes: doc.getElementById('status-bytes'),
@@ -382,6 +403,7 @@
     const formInputs = [
       el.splitInput,
       el.splitPickInput,
+      el.splitClearInput,
       el.splitOutput,
       el.splitPickOutput,
       el.splitClearOutput,
@@ -389,15 +411,17 @@
       el.splitSubmit,
       el.verifyBundle,
       el.verifyPickBundle,
+      el.verifyClearBundle,
       el.verifySubmit,
       el.mergeBundle,
       el.mergePickBundle,
+      el.mergeClearBundle,
       el.mergeOutput,
       el.mergePickOutput,
       el.mergeClearOutput,
       el.mergeSubmit,
       ...el.tabs,
-    ];
+    ].filter(Boolean);
 
     const statusState = {
       phase: 'idle',
@@ -408,10 +432,22 @@
       reusedChunks: 0,
     };
     let operationGeneration = 0;
+    let announcementGeneration = 0;
+    let pendingAnnouncementHandle = null;
+    let lastErrorMessage = '';
     let activeTabId =
       (el.tabs.find((tab) => tab.getAttribute('aria-selected') === 'true') || el.tabs[0])?.dataset
         ?.tab || 'split';
     let panelAnimation = null;
+
+    function syncTabFocusability() {
+      for (const tab of el.tabs) {
+        const selected = tab.dataset.tab === activeTabId;
+        tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+        tab.setAttribute('tabindex', selected ? '0' : '-1');
+      }
+    }
+    syncTabFocusability();
 
     const themeRoot = doc.documentElement || null;
     const matchMedia = win && typeof win.matchMedia === 'function' ? win.matchMedia.bind(win) : null;
@@ -515,7 +551,79 @@
     }
     applyAppearance(currentAppearance, { persist: false });
 
+    function scheduleAnnouncementTurn(cb) {
+      if (requestFrame) {
+        return { kind: 'raf', id: requestFrame(cb) };
+      }
+      if (win && typeof win.setTimeout === 'function') {
+        return { kind: 'timeout', id: win.setTimeout(cb, 0) };
+      }
+      return { kind: 'none', id: null };
+    }
+
+    function cancelPendingAnnouncement() {
+      announcementGeneration += 1;
+      if (!pendingAnnouncementHandle) {
+        return;
+      }
+      if (pendingAnnouncementHandle.kind === 'raf') {
+        cancelFrame(pendingAnnouncementHandle.id);
+      } else if (
+        pendingAnnouncementHandle.kind === 'timeout' &&
+        win &&
+        typeof win.clearTimeout === 'function'
+      ) {
+        win.clearTimeout(pendingAnnouncementHandle.id);
+      }
+      pendingAnnouncementHandle = null;
+    }
+
+    function revealStatusTarget(target) {
+      if (!target || typeof target.scrollIntoView !== 'function') {
+        return;
+      }
+      const reduced = Boolean(reducedMotionMql && reducedMotionMql.matches);
+      target.scrollIntoView({
+        block: 'nearest',
+        inline: 'nearest',
+        behavior: reduced ? 'auto' : 'smooth',
+      });
+    }
+
+    function replayErrorAnnouncement(expectedText) {
+      cancelPendingAnnouncement();
+      const expectedToken = announcementGeneration;
+      const isStillActiveError = () =>
+        mounted &&
+        expectedToken === announcementGeneration &&
+        statusState.phase === 'error' &&
+        !statusState.shutdownPending;
+
+      pendingAnnouncementHandle = scheduleAnnouncementTurn(() => {
+        pendingAnnouncementHandle = null;
+        if (!isStillActiveError()) {
+          return;
+        }
+        if (el.statusMessage) {
+          el.statusMessage.textContent = '';
+        }
+        pendingAnnouncementHandle = scheduleAnnouncementTurn(() => {
+          pendingAnnouncementHandle = null;
+          if (!isStillActiveError()) {
+            return;
+          }
+          if (el.statusMessage) {
+            el.statusMessage.textContent = expectedText;
+          }
+        });
+      });
+    }
+
     function renderStatus() {
+      cancelPendingAnnouncement();
+      if (statusState.phase !== 'error' || statusState.shutdownPending) {
+        lastErrorMessage = '';
+      }
       const view = deriveStatusView(statusState);
       el.statusBadge.textContent = view.badge;
       el.statusBadge.className = `badge ${view.badgeClass}`;
@@ -527,6 +635,17 @@
       el.statusProgress.value = view.percent;
       if (el.statusProgressFill && el.statusProgressFill.style) {
         el.statusProgressFill.style.width = `${view.percent}%`;
+      }
+      if (el.statusBlocks.length > 0) {
+        const litCount =
+          view.percent >= 100
+            ? el.statusBlocks.length
+            : Math.floor((view.percent / 100) * el.statusBlocks.length);
+        el.statusBlocks.forEach((block, idx) => {
+          if (block && block.classList && typeof block.classList.toggle === 'function') {
+            block.classList.toggle('is-done', idx < litCount);
+          }
+        });
       }
       if (el.statusPercent) {
         el.statusPercent.textContent = `${view.percent}%`;
@@ -556,6 +675,7 @@
         const selected = tab.dataset.tab === tabId;
         tab.classList.toggle('is-active', selected);
         tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+        tab.setAttribute('tabindex', selected ? '0' : '-1');
       }
       let activePanel = null;
       for (const panel of el.panels) {
@@ -686,20 +806,37 @@
       return channel;
     }
 
+    function showErrorState(detailText) {
+      const sameErrorAlreadyDisplayed =
+        statusState.phase === 'error' &&
+        lastErrorMessage.length > 0 &&
+        lastErrorMessage === detailText;
+      statusState.phase = 'error';
+      statusState.detail = detailText;
+      renderStatus();
+      lastErrorMessage = detailText;
+      if (sameErrorAlreadyDisplayed) {
+        replayErrorAnnouncement(detailText);
+      }
+      revealStatusTarget(el.statusResult);
+    }
+
     function applyCommandError(rawErr) {
       const err = normalizeGuiError(rawErr);
       statusState.reusedChunks = 0;
       if (statusState.shutdownPending && err.code === 'Cancelled') {
         statusState.phase = 'cancelled';
         statusState.detail = 'Shutdown in progress; operation cancelled.';
+        renderStatus();
+        revealStatusTarget(el.statusResult);
       } else if (err.code === 'Cancelled') {
         statusState.phase = 'cancelled';
         statusState.detail = err.message;
+        renderStatus();
+        revealStatusTarget(el.statusResult);
       } else {
-        statusState.phase = 'error';
-        statusState.detail = err.message;
+        showErrorState(err.message);
       }
-      renderStatus();
     }
 
     async function handlePicker(invokePicker, applyValue) {
@@ -735,10 +872,13 @@
     el.tabs.forEach((tab, index) => {
       tab.addEventListener('click', () => setActiveTab(tab.dataset.tab));
       tab.addEventListener('keydown', (event) => {
-        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') {
           return;
         }
-        const delta = event.key === 'ArrowLeft' ? -1 : 1;
+        if (statusState.phase === 'running' || statusState.shutdownPending) {
+          return;
+        }
+        const delta = event.key === 'ArrowUp' ? -1 : 1;
         const next = el.tabs[(index + el.tabs.length + delta) % el.tabs.length];
         if (!next) {
           return;
@@ -753,11 +893,152 @@
       });
     });
 
+    function extractDisplayBasename(rawPath) {
+      if (typeof rawPath !== 'string' || rawPath.length === 0) {
+        return '';
+      }
+      const isWindowsPath = /^[A-Za-z]:|^\\\\/.test(rawPath);
+      const isSep = (ch) => ch === '/' || (isWindowsPath && ch === '\\');
+
+      let minEnd = 0;
+      if (isWindowsPath) {
+        minEnd = /^[A-Za-z]:[\\/]/.test(rawPath) ? 3 : 2;
+      } else if (rawPath[0] === '/') {
+        minEnd = 1;
+      }
+
+      let end = rawPath.length;
+      while (end > minEnd && isSep(rawPath[end - 1])) {
+        end -= 1;
+      }
+      const trimmed = rawPath.slice(0, end);
+      let sep = -1;
+      for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+        if (isSep(trimmed[i])) {
+          sep = i;
+          break;
+        }
+      }
+      if (sep < 0 || sep === trimmed.length - 1) {
+        return trimmed;
+      }
+      return trimmed.slice(sep + 1);
+    }
+
+    function syncSourceCard({
+      input,
+      titleEl,
+      metaEl,
+      pickLabelEl,
+      clearBtn,
+      emptyTitle,
+      emptyMeta,
+      emptyButton,
+      selectedMeta,
+      selectedButton,
+    }) {
+      const value = input ? input.value : '';
+      const hasValue = typeof value === 'string' && value.length > 0;
+      setTextIfChanged(titleEl, hasValue ? extractDisplayBasename(value) : emptyTitle);
+      setTextIfChanged(metaEl, hasValue ? selectedMeta : emptyMeta);
+      setTextIfChanged(pickLabelEl, hasValue ? selectedButton : emptyButton);
+      setHiddenIfChanged(clearBtn, !hasValue);
+    }
+
+    const sourceCardConfigs = {
+      split: {
+        input: el.splitInput,
+        titleEl: el.splitSourceTitle,
+        metaEl: el.splitSourceMeta,
+        pickLabelEl: el.splitPickInputLabel,
+        clearBtn: el.splitClearInput,
+        emptyTitle: 'Choose your file.',
+        emptyMeta: 'Choose a file of any type to split into smaller parts.',
+        emptyButton: 'Browse files',
+        selectedMeta: 'Ready to split · exact path preserved below',
+        selectedButton: 'Change file',
+      },
+      verify: {
+        input: el.verifyBundle,
+        titleEl: el.verifyBundleTitle,
+        metaEl: el.verifyBundleMeta,
+        pickLabelEl: el.verifyPickBundleLabel,
+        clearBtn: el.verifyClearBundle,
+        emptyTitle: 'Choose a bundle folder.',
+        emptyMeta: 'Select the folder containing manifest.json and part chunk files.',
+        emptyButton: 'Browse folder',
+        selectedMeta: 'Ready to verify · exact path preserved below',
+        selectedButton: 'Change folder',
+      },
+      merge: {
+        input: el.mergeBundle,
+        titleEl: el.mergeBundleTitle,
+        metaEl: el.mergeBundleMeta,
+        pickLabelEl: el.mergePickBundleLabel,
+        clearBtn: el.mergeClearBundle,
+        emptyTitle: 'Choose a bundle folder.',
+        emptyMeta: 'Select a .chunks bundle folder to restore its original file.',
+        emptyButton: 'Browse folder',
+        selectedMeta: 'Ready to merge · exact path preserved below',
+        selectedButton: 'Change folder',
+      },
+    };
+
+    function syncAllSourceCards() {
+      syncSourceCard(sourceCardConfigs.split);
+      syncSourceCard(sourceCardConfigs.verify);
+      syncSourceCard(sourceCardConfigs.merge);
+    }
+
+    el.splitInput.addEventListener('input', () => syncSourceCard(sourceCardConfigs.split));
+    el.verifyBundle.addEventListener('input', () => syncSourceCard(sourceCardConfigs.verify));
+    el.mergeBundle.addEventListener('input', () => syncSourceCard(sourceCardConfigs.merge));
+
+    if (el.splitClearInput) {
+      el.splitClearInput.addEventListener('click', () => {
+        if (statusState.phase === 'running' || statusState.shutdownPending) {
+          return;
+        }
+        el.splitInput.value = '';
+        syncSourceCard(sourceCardConfigs.split);
+        if (el.splitPickInput && typeof el.splitPickInput.focus === 'function') {
+          el.splitPickInput.focus();
+        }
+      });
+    }
+
+    if (el.verifyClearBundle) {
+      el.verifyClearBundle.addEventListener('click', () => {
+        if (statusState.phase === 'running' || statusState.shutdownPending) {
+          return;
+        }
+        el.verifyBundle.value = '';
+        syncSourceCard(sourceCardConfigs.verify);
+        if (el.verifyPickBundle && typeof el.verifyPickBundle.focus === 'function') {
+          el.verifyPickBundle.focus();
+        }
+      });
+    }
+
+    if (el.mergeClearBundle) {
+      el.mergeClearBundle.addEventListener('click', () => {
+        if (statusState.phase === 'running' || statusState.shutdownPending) {
+          return;
+        }
+        el.mergeBundle.value = '';
+        syncSourceCard(sourceCardConfigs.merge);
+        if (el.mergePickBundle && typeof el.mergePickBundle.focus === 'function') {
+          el.mergePickBundle.focus();
+        }
+      });
+    }
+
     el.splitPickInput.addEventListener('click', () =>
       handlePicker(
         () => open({ directory: false, multiple: false, title: 'Select File to Split' }),
         (selected) => {
           el.splitInput.value = selected;
+          syncSourceCard(sourceCardConfigs.split);
         },
       ),
     );
@@ -793,6 +1074,7 @@
           }),
         (selected) => {
           el.verifyBundle.value = selected;
+          syncSourceCard(sourceCardConfigs.verify);
         },
       ),
     );
@@ -807,6 +1089,7 @@
           }),
         (selected) => {
           el.mergeBundle.value = selected;
+          syncSourceCard(sourceCardConfigs.merge);
         },
       ),
     );
@@ -841,20 +1124,16 @@
       }
       const inputPath = el.splitInput.value;
       if (!inputPath) {
-        statusState.phase = 'error';
         statusState.progress = null;
         statusState.reusedChunks = 0;
-        statusState.detail = 'Invalid input: please choose an input file to split.';
-        renderStatus();
+        showErrorState('Invalid input: please choose an input file to split.');
         return;
       }
       const parsedMib = parsePositiveSafeIntegerMib(el.splitChunkSize.value);
       if (!parsedMib.ok) {
-        statusState.phase = 'error';
         statusState.progress = null;
         statusState.reusedChunks = 0;
-        statusState.detail = parsedMib.error;
-        renderStatus();
+        showErrorState(parsedMib.error);
         return;
       }
 
@@ -868,6 +1147,7 @@
       statusState.detail = '';
       statusState.reusedChunks = 0;
       renderStatus();
+      revealStatusTarget(el.statusActions);
 
       try {
         const res = await invoke(TAB_CONFIG.split.command, {
@@ -880,6 +1160,7 @@
         statusState.detail = `Created bundle: ${res.bundle_path}`;
         statusState.reusedChunks = res.reused_chunks || 0;
         renderStatus();
+        revealStatusTarget(el.statusResult);
       } catch (err) {
         applyCommandError(err);
       }
@@ -891,11 +1172,9 @@
       }
       const bundlePath = el.verifyBundle.value;
       if (!bundlePath) {
-        statusState.phase = 'error';
         statusState.progress = null;
         statusState.reusedChunks = 0;
-        statusState.detail = 'Invalid input: please choose a bundle folder to verify.';
-        renderStatus();
+        showErrorState('Invalid input: please choose a bundle folder to verify.');
         return;
       }
 
@@ -906,6 +1185,7 @@
       statusState.detail = '';
       statusState.reusedChunks = 0;
       renderStatus();
+      revealStatusTarget(el.statusActions);
 
       try {
         const res = await invoke(TAB_CONFIG.verify.command, {
@@ -915,6 +1195,7 @@
         statusState.phase = 'success';
         statusState.detail = `Verified bundle: ${res.bundle_path}`;
         renderStatus();
+        revealStatusTarget(el.statusResult);
       } catch (err) {
         applyCommandError(err);
       }
@@ -926,11 +1207,9 @@
       }
       const bundlePath = el.mergeBundle.value;
       if (!bundlePath) {
-        statusState.phase = 'error';
         statusState.progress = null;
         statusState.reusedChunks = 0;
-        statusState.detail = 'Invalid input: please choose a bundle folder to merge.';
-        renderStatus();
+        showErrorState('Invalid input: please choose a bundle folder to merge.');
         return;
       }
 
@@ -944,6 +1223,7 @@
       statusState.detail = '';
       statusState.reusedChunks = 0;
       renderStatus();
+      revealStatusTarget(el.statusActions);
 
       const outcome = await executeMergeWithConsent({
         bundlePath,
@@ -959,10 +1239,12 @@
         statusState.phase = 'success';
         statusState.detail = `Merged file: ${outcome.result.destination_path}`;
         renderStatus();
+        revealStatusTarget(el.statusResult);
       } else if (outcome.status === 'shutdown') {
         statusState.phase = 'cancelled';
         statusState.detail = 'Shutdown in progress; operation cancelled.';
         renderStatus();
+        revealStatusTarget(el.statusResult);
       } else {
         applyCommandError(outcome.error);
       }
@@ -984,6 +1266,7 @@
     if (win && typeof win.addEventListener === 'function') {
       win.addEventListener('pagehide', () => {
         mounted = false;
+        cancelPendingAnnouncement();
         if (typeof unlistenShutdown === 'function') {
           unlistenShutdown();
           unlistenShutdown = null;
@@ -1000,6 +1283,7 @@
       });
     }
 
+    syncAllSourceCards();
     renderStatus();
   }
 
