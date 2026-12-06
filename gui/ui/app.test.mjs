@@ -290,8 +290,12 @@ function createFakeDom(domOpts = {}) {
       animations,
       style: null,
       focused: false,
+      scrollCalls: [],
       focus() {
         el.focused = true;
+      },
+      scrollIntoView(opts) {
+        el.scrollCalls.push(opts);
       },
       getBoundingClientRect() {
         return { left: 0, top: 0, width: 400, height: 300 };
@@ -359,27 +363,47 @@ function createFakeDom(domOpts = {}) {
   }
 
   for (const tab of ['split', 'verify', 'merge']) {
-    makeElement(`tab-${tab}`, ['tab-button'], { tab });
+    const tabBtn = makeElement(`tab-${tab}`, ['tab-button'], { tab });
+    tabBtn.setAttribute('aria-selected', tab === 'split' ? 'true' : 'false');
+    tabBtn.setAttribute('tabindex', tab === 'split' ? '0' : '-1');
     const panel = makeElement(`panel-${tab}`, ['tab-panel', 'cp-pane'], { panel: tab });
     panel.hidden = tab !== 'split';
     panel.inert = tab !== 'split';
+    makeElement(`${tab}-source-card`, ['studio-card', 'studio-hero', 'cp-pane']);
   }
   makeElement('status-panel', ['status-panel', 'cp-pane']);
+  makeElement('status-result', ['studio-result']);
+  makeElement('status-actions', ['studio-status-actions']);
+  for (let i = 0; i < 9; i += 1) {
+    makeElement(`status-block-${i}`, ['studio-block']);
+  }
   const appearanceSelect = makeElement('appearance-select');
   appearanceSelect.value = 'system';
 
   for (const id of [
     'split-input-path',
+    'split-source-title',
+    'split-source-meta',
     'split-pick-input',
+    'split-pick-input-label',
+    'split-clear-input',
     'split-output-dir',
     'split-pick-output',
     'split-clear-output',
     'split-submit',
     'verify-bundle-path',
+    'verify-bundle-title',
+    'verify-bundle-meta',
     'verify-pick-bundle',
+    'verify-pick-bundle-label',
+    'verify-clear-bundle',
     'verify-submit',
     'merge-bundle-path',
+    'merge-bundle-title',
+    'merge-bundle-meta',
     'merge-pick-bundle',
+    'merge-pick-bundle-label',
+    'merge-clear-bundle',
     'merge-output-path',
     'merge-pick-output',
     'merge-clear-output',
@@ -1484,4 +1508,517 @@ test('successful split with reused chunks shows the reuse line', async () => {
   assert.equal(dom.el['status-badge'].textContent, 'Completed');
   assert.equal(dom.el['status-reuse'].textContent, 'Reused chunks: 3');
   assert.equal(dom.el['status-reuse'].hidden, false);
+});
+
+test('Studio source cards display prominent basename, keep exact trailing-space paths, handle clear, and lock during work', async () => {
+  const splitDeferred = createDeferred();
+  let lastInvokedInput = null;
+  const dom = createFakeDom();
+  const tauri = createFakeTauri({
+    open: async (opts) => {
+      if (opts.title === 'Select File to Split') {
+        return '/tmp/dir/space file ';
+      }
+      return '/work/merge.chunks';
+    },
+    invoke: async (cmd, args) => {
+      assert.equal(cmd, 'run_split');
+      lastInvokedInput = args.inputPath;
+      return splitDeferred.promise;
+    },
+  });
+
+  app.mountUi({ document: dom.doc, window: dom.win, tauri });
+
+  // Initial empty state across Split, Verify, and Merge.
+  assert.equal(dom.el['split-source-title'].textContent, 'Choose your file.');
+  assert.equal(dom.el['split-pick-input-label'].textContent, 'Browse files');
+  assert.equal(dom.el['split-clear-input'].hidden, true);
+  assert.equal(dom.el['verify-bundle-title'].textContent, 'Choose a bundle folder.');
+  assert.equal(dom.el['verify-clear-bundle'].hidden, true);
+  assert.equal(dom.el['merge-bundle-title'].textContent, 'Choose a bundle folder.');
+  assert.equal(dom.el['merge-clear-bundle'].hidden, true);
+
+  // Pick Split file with literal trailing space -> prominent basename shown, full path preserved.
+  await dom.el['split-pick-input'].trigger('click');
+  assert.equal(dom.el['split-input-path'].value, '/tmp/dir/space file ');
+  assert.equal(dom.el['split-source-title'].textContent, 'space file ');
+  assert.equal(dom.el['split-pick-input-label'].textContent, 'Change file');
+  assert.equal(dom.el['split-clear-input'].hidden, false);
+
+  // Manual typed Verify folder with trailing separator preserves exact input value.
+  dom.el['verify-bundle-path'].value = 'C:\\work\\bundle.chunks\\';
+  await dom.el['verify-bundle-path'].trigger('input');
+  assert.equal(dom.el['verify-bundle-path'].value, 'C:\\work\\bundle.chunks\\');
+  assert.equal(dom.el['verify-bundle-title'].textContent, 'bundle.chunks');
+  assert.equal(dom.el['verify-pick-bundle-label'].textContent, 'Change folder');
+  assert.equal(dom.el['verify-clear-bundle'].hidden, false);
+
+  // Pick Merge folder.
+  await dom.el['merge-pick-bundle'].trigger('click');
+  assert.equal(dom.el['merge-bundle-path'].value, '/work/merge.chunks');
+  assert.equal(dom.el['merge-bundle-title'].textContent, 'merge.chunks');
+  assert.equal(dom.el['merge-clear-bundle'].hidden, false);
+
+  // During active Split, Remove buttons lock and cannot clear paths.
+  const runningSplit = dom.el['split-submit'].trigger('click');
+  assert.equal(lastInvokedInput, '/tmp/dir/space file ');
+  assert.equal(dom.el['split-clear-input'].disabled, true);
+  assert.equal(dom.el['verify-clear-bundle'].disabled, true);
+  assert.equal(dom.el['merge-clear-bundle'].disabled, true);
+  await dom.el['split-clear-input'].trigger('click');
+  assert.equal(dom.el['split-input-path'].value, '/tmp/dir/space file ');
+
+  splitDeferred.resolve({ bundle_path: '/tmp/dir/space file .chunks', reused_chunks: 0 });
+  await runningSplit;
+  assert.equal(dom.el['split-clear-input'].disabled, false);
+
+  // After completion, Remove clears the input and restores idle hero copy.
+  await dom.el['split-clear-input'].trigger('click');
+  assert.equal(dom.el['split-input-path'].value, '');
+  assert.equal(dom.el['split-source-title'].textContent, 'Choose your file.');
+  assert.equal(dom.el['split-pick-input-label'].textContent, 'Browse files');
+  assert.equal(dom.el['split-clear-input'].hidden, true);
+});
+
+test('Studio status progress blocks track real percent through finalizing, completion, and zero-percent reset', async () => {
+  const splitDeferred = createDeferred();
+  let capturedProgress = null;
+  const dom = createFakeDom();
+  const tauri = createFakeTauri({
+    invoke: async (_cmd, args) => {
+      capturedProgress = args.onProgress;
+      return splitDeferred.promise;
+    },
+  });
+
+  app.mountUi({ document: dom.doc, window: dom.win, tauri });
+  const litBlocks = () =>
+    dom.doc
+      .querySelectorAll('.studio-block')
+      .filter((b) => b.classList.contains('is-done')).length;
+
+  assert.equal(litBlocks(), 0);
+  dom.el['split-input-path'].value = '/work/movie.mkv';
+  const runningSplit = dom.el['split-submit'].trigger('click');
+  assert.equal(litBlocks(), 0);
+
+  capturedProgress.onmessage({
+    total_chunks: 10,
+    current_chunk: 4,
+    total_bytes: 1000,
+    bytes_processed: 500,
+  });
+  assert.equal(dom.el['status-percent'].textContent, '50%');
+  assert.equal(litBlocks(), 4);
+
+  capturedProgress.onmessage({
+    total_chunks: 10,
+    current_chunk: 9,
+    total_bytes: 1000,
+    bytes_processed: 1000,
+  });
+  assert.equal(dom.el['status-badge'].textContent, 'Finalizing');
+  assert.equal(litBlocks(), 9);
+
+  splitDeferred.resolve({ bundle_path: '/work/movie.mkv.chunks', reused_chunks: 2 });
+  await runningSplit;
+  assert.equal(dom.el['status-badge'].textContent, 'Completed');
+  assert.equal(litBlocks(), 9);
+  assert.equal(dom.el['status-reuse'].textContent, 'Reused chunks: 2');
+
+  // Empty Verify submit resets metrics/progress to 0%.
+  await dom.el['tab-verify'].trigger('click');
+  dom.el['verify-bundle-path'].value = '';
+  await dom.el['verify-submit'].trigger('click');
+  assert.equal(litBlocks(), 0);
+});
+
+test('Studio index.html and styles.css enforce sidebar rail, palette tokens, pointer glow geometry, and no prototype placeholders', () => {
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
+
+  assert.match(html, /class="studio-sidebar"/);
+  assert.match(html, /src="icon\.svg"/);
+  assert.match(html, /id="split-chunk-size"[^>]*value="500"/s);
+  assert.equal((html.match(/class="cp-pane"|cp-pane\b/g) || []).length >= 4, true);
+  assert.equal((html.match(/class="studio-block"/g) || []).length, 9);
+
+  for (const forbidden of ['Design preview', 'Try sample', 'Estimated output', 'Resumable splitting', '>Pause<', '>Activity<', '>Settings<']) {
+    assert.equal(html.includes(forbidden), false, `unexpected placeholder markup: ${forbidden}`);
+  }
+
+  for (const token of [
+    '--canvas: #f6f7fa',
+    '--sidebar: #edf0f4',
+    '--ink: #252a35',
+    '--accent: #5145cd',
+    '--card-rim: #d5dbe5',
+    'width: 156px',
+    'width: 49px',
+    'ellipse 270px 200px',
+    'min-height: 278px',
+    'scroll-margin-block',
+  ]) {
+    assert.equal(css.includes(token), true, `missing expected Studio token/rule: ${token}`);
+  }
+  assert.equal(/scroll-behavior\s*:\s*smooth/i.test(css), false);
+
+  const tablistMatch = html.match(/<nav\b[^>]*\brole="tablist"[^>]*>/i);
+  assert.ok(tablistMatch, 'expected tablist nav in index.html');
+  assert.match(tablistMatch[0], /\baria-orientation="vertical"/);
+  assert.match(html, /id="tab-split"[^>]*\btabindex="0"/s);
+  assert.match(html, /id="tab-verify"[^>]*\btabindex="-1"/s);
+  assert.match(html, /id="tab-merge"[^>]*\btabindex="-1"/s);
+});
+
+test('consecutive invalid Verify clicks reveal .studio-result twice, send zero commands, and deterministically replay the unchanged error', async () => {
+  let invokeCalls = 0;
+  const dom = createFakeDom();
+  const tauri = createFakeTauri({
+    invoke: async () => {
+      invokeCalls += 1;
+      return {};
+    },
+  });
+
+  app.mountUi({ document: dom.doc, window: dom.win, tauri });
+  await dom.el['tab-verify'].trigger('click');
+  dom.el['verify-bundle-path'].value = '';
+
+  const actionsEl = dom.el['status-actions'];
+  const resultEl = dom.el['status-result'];
+  const messageEl = dom.el['status-message'];
+
+  // First click: establishes error and reveals .studio-result once.
+  await dom.el['verify-submit'].trigger('click');
+  assert.equal(invokeCalls, 0);
+  assert.equal(messageEl.textContent, 'Invalid input: please choose a bundle folder to verify.');
+  assert.equal(resultEl.scrollCalls.length, 1);
+  assert.deepEqual(resultEl.scrollCalls[0], { block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+  assert.equal(actionsEl.scrollCalls.length, 0);
+  assert.equal(dom.win.pendingFrameCount(), 0);
+
+  // Track writes on status-message before the repeated click.
+  const messageWrites = trackPropertyWrites(messageEl, 'textContent');
+
+  // Second consecutive invalid click: reveals .studio-result again and replays the unchanged message across turns.
+  await dom.el['verify-submit'].trigger('click');
+  assert.equal(invokeCalls, 0);
+  assert.equal(resultEl.scrollCalls.length, 2);
+  assert.equal(actionsEl.scrollCalls.length, 0);
+  assert.equal(messageEl.textContent, 'Invalid input: please choose a bundle folder to verify.');
+  assert.equal(dom.win.pendingFrameCount(), 1);
+  assert.equal(dom.win.flushNextFrame(), true);
+  assert.equal(messageEl.textContent, '');
+  assert.equal(dom.win.pendingFrameCount(), 1);
+  assert.equal(dom.win.flushNextFrame(), true);
+  assert.equal(dom.win.pendingFrameCount(), 0);
+  assert.equal(messageEl.textContent, 'Invalid input: please choose a bundle folder to verify.');
+  assert.equal(messageWrites.count(), 2);
+});
+
+test('status reveals target actions on start, result on outcomes and current picker errors, ignore stale rejections and ticks, and use auto for reduced motion', async () => {
+  const pickerDeferred = createDeferred();
+  const verifyDeferred = createDeferred();
+  const stalePickerDeferred = createDeferred();
+  let pickerMode = 'reject-current';
+  let progressChannel = null;
+  let invokeHandler = async (_cmd, args) => {
+    progressChannel = args.onProgress;
+    return verifyDeferred.promise;
+  };
+
+  const dom = createFakeDom({ reducedMotion: false });
+  const tauri = createFakeTauri({
+    open: async () => {
+      if (pickerMode === 'reject-current') {
+        return pickerDeferred.promise;
+      }
+      return stalePickerDeferred.promise;
+    },
+    invoke: (cmd, args) => invokeHandler(cmd, args),
+  });
+
+  app.mountUi({ document: dom.doc, window: dom.win, tauri });
+  const actionsEl = dom.el['status-actions'];
+  const resultEl = dom.el['status-result'];
+  const cancelBtn = dom.el['cancel-button'];
+
+  // 1. Current picker rejection reveals .studio-result.
+  const pendingPick = dom.el['split-pick-input'].trigger('click');
+  pickerDeferred.reject(new Error('Disk unreadable'));
+  await pendingPick;
+  assert.equal(dom.el['status-message'].textContent, 'Disk unreadable');
+  assert.equal(resultEl.scrollCalls.length, 1);
+  assert.equal(actionsEl.scrollCalls.length, 0);
+
+  // 2. Starting stale picker then launching Verify invalidates stale picker, reveals .studio-status-actions, and keeps Cancel unfocused.
+  pickerMode = 'stale';
+  await dom.el['tab-verify'].trigger('click');
+  assert.equal(resultEl.scrollCalls.length, 1);
+  assert.equal(actionsEl.scrollCalls.length, 0);
+
+  dom.el['verify-bundle-path'].value = '/work/bundle.chunks';
+  const stalePick = dom.el['verify-pick-bundle'].trigger('click');
+
+  const runningVerify = dom.el['verify-submit'].trigger('click');
+  assert.equal(actionsEl.scrollCalls.length, 1);
+  assert.deepEqual(actionsEl.scrollCalls[0], { block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+  assert.equal(cancelBtn.focused, false);
+
+  // Ordinary progress ticks and appearance changes cause zero reveals and zero live-region writes.
+  const messageWrites = trackPropertyWrites(dom.el['status-message'], 'textContent');
+  progressChannel.onmessage({
+    total_chunks: 4,
+    current_chunk: 1,
+    total_bytes: 400,
+    bytes_processed: 200,
+  });
+  dom.el['appearance-select'].value = 'dark';
+  await dom.el['appearance-select'].trigger('change');
+  assert.equal(actionsEl.scrollCalls.length, 1);
+  assert.equal(resultEl.scrollCalls.length, 1);
+  assert.equal(messageWrites.count(), 0);
+
+  // Stale picker rejects while running -> zero reveals.
+  stalePickerDeferred.reject(new Error('Late dialog crash'));
+  await stalePick;
+  assert.equal(actionsEl.scrollCalls.length, 1);
+  assert.equal(resultEl.scrollCalls.length, 1);
+  assert.equal(dom.el['status-badge'].textContent, 'Verify');
+
+  // Completion reveals .studio-result.
+  verifyDeferred.resolve({ bundle_path: '/work/bundle.chunks' });
+  await runningVerify;
+  assert.equal(resultEl.scrollCalls.length, 2);
+  assert.equal(actionsEl.scrollCalls.length, 1);
+  assert.equal(dom.el['status-message'].textContent, 'Verified bundle: /work/bundle.chunks');
+
+  // Cancellation and command error reveal .studio-result, using behavior: 'auto' under reduced motion.
+  dom.win.setMediaMatch('(prefers-reduced-motion: reduce)', true);
+  invokeHandler = async () => {
+    throw { code: 'Cancelled', message: 'Operation cancelled.' };
+  };
+  await dom.el['verify-submit'].trigger('click');
+  assert.equal(actionsEl.scrollCalls.length, 2);
+  assert.deepEqual(actionsEl.scrollCalls[1], { block: 'nearest', inline: 'nearest', behavior: 'auto' });
+  assert.equal(resultEl.scrollCalls.length, 3);
+  assert.deepEqual(resultEl.scrollCalls[2], { block: 'nearest', inline: 'nearest', behavior: 'auto' });
+
+  invokeHandler = async () => {
+    throw { code: 'Io', message: 'File system error: denied' };
+  };
+  await dom.el['verify-submit'].trigger('click');
+  assert.equal(actionsEl.scrollCalls.length, 3);
+  assert.equal(resultEl.scrollCalls.length, 4);
+  assert.deepEqual(resultEl.scrollCalls[3], { block: 'nearest', inline: 'nearest', behavior: 'auto' });
+});
+
+test('superseded error replay cannot overwrite a newer error, newly started operation, or shutdown', async () => {
+  // 1. Newer error supersedes pending replay (including after clear turn).
+  const domErr = createFakeDom();
+  app.mountUi({ document: domErr.doc, window: domErr.win, tauri: createFakeTauri() });
+  await domErr.el['tab-verify'].trigger('click');
+  domErr.el['verify-bundle-path'].value = '';
+  await domErr.el['verify-submit'].trigger('click');
+  await domErr.el['verify-submit'].trigger('click');
+  assert.equal(domErr.win.flushNextFrame(), true);
+  assert.equal(domErr.el['status-message'].textContent, '');
+  assert.equal(domErr.win.pendingFrameCount(), 1);
+
+  await domErr.el['tab-merge'].trigger('click');
+  domErr.el['merge-bundle-path'].value = '';
+  await domErr.el['merge-submit'].trigger('click');
+  assert.equal(domErr.el['status-message'].textContent, 'Invalid input: please choose a bundle folder to merge.');
+  domErr.win.flushNextFrame();
+  assert.equal(domErr.el['status-message'].textContent, 'Invalid input: please choose a bundle folder to merge.');
+
+  // 2. Newly started operation supersedes pending replay.
+  const verifyDeferred = createDeferred();
+  const domRun = createFakeDom();
+  app.mountUi({
+    document: domRun.doc,
+    window: domRun.win,
+    tauri: createFakeTauri({ invoke: async () => verifyDeferred.promise }),
+  });
+  await domRun.el['tab-verify'].trigger('click');
+  domRun.el['verify-bundle-path'].value = '';
+  await domRun.el['verify-submit'].trigger('click');
+  await domRun.el['verify-submit'].trigger('click');
+  assert.equal(domRun.win.flushNextFrame(), true);
+  assert.equal(domRun.el['status-message'].textContent, '');
+
+  domRun.el['verify-bundle-path'].value = '/work/valid.chunks';
+  const runningVerify = domRun.el['verify-submit'].trigger('click');
+  assert.equal(domRun.el['status-message'].textContent, 'Verify in progress...');
+  domRun.win.flushNextFrame();
+  assert.equal(domRun.el['status-message'].textContent, 'Verify in progress...');
+  verifyDeferred.resolve({ bundle_path: '/work/valid.chunks' });
+  await runningVerify;
+
+  // 3. Shutdown supersedes pending replay without letting any deferred frame write later.
+  const domClose = createFakeDom();
+  const tauriClose = createFakeTauri();
+  app.mountUi({ document: domClose.doc, window: domClose.win, tauri: tauriClose });
+  await Promise.resolve();
+  await domClose.el['tab-verify'].trigger('click');
+  domClose.el['verify-bundle-path'].value = '';
+  await domClose.el['verify-submit'].trigger('click');
+  await domClose.el['verify-submit'].trigger('click');
+  assert.equal(domClose.win.flushNextFrame(), true);
+  assert.equal(domClose.el['status-message'].textContent, '');
+  assert.equal(domClose.win.pendingFrameCount(), 1);
+
+  tauriClose.emitEvent('cancelling-on-close');
+  assert.equal(domClose.el['status-badge'].textContent, 'Closing');
+  assert.equal(domClose.el['status-result-title'].textContent, 'Closing');
+  assert.equal(domClose.win.pendingFrameCount(), 0);
+  const afterCloseWrites = trackPropertyWrites(domClose.el['status-message'], 'textContent');
+  assert.equal(domClose.win.flushNextFrame(), false);
+  assert.equal(afterCloseWrites.count(), 0);
+});
+
+test('pagehide cancels the pending repeated-error announcement', async () => {
+  const dom = createFakeDom();
+  app.mountUi({ document: dom.doc, window: dom.win, tauri: createFakeTauri() });
+  await dom.el['tab-verify'].trigger('click');
+  await dom.el['verify-submit'].trigger('click');
+
+  const message = dom.el['status-message'];
+  assert.equal(message.textContent, 'Invalid input: please choose a bundle folder to verify.');
+  await dom.el['verify-submit'].trigger('click');
+  assert.equal(dom.win.flushNextFrame(), true);
+  assert.equal(message.textContent, '');
+  assert.equal(dom.win.pendingFrameCount(), 1);
+
+  const messageWrites = trackPropertyWrites(message, 'textContent');
+  const cancellationsBeforeHide = dom.win.cancelledFrames.length;
+  dom.win.trigger('pagehide');
+
+  assert.equal(dom.win.cancelledFrames.length, cancellationsBeforeHide + 1);
+  assert.equal(dom.win.pendingFrameCount(), 0);
+  assert.equal(dom.win.flushNextFrame(), false);
+  assert.equal(messageWrites.count(), 0);
+});
+
+test('vertical sidebar supports Up/Down wrapping, single roving tabindex, locks during work and shutdown, and Remove returns focus to Browse', async () => {
+  const verifyDeferred = createDeferred();
+  const dom = createFakeDom();
+  const tauri = createFakeTauri({ invoke: async () => verifyDeferred.promise });
+  app.mountUi({ document: dom.doc, window: dom.win, tauri });
+
+  const tabSplit = dom.el['tab-split'];
+  const tabVerify = dom.el['tab-verify'];
+  const tabMerge = dom.el['tab-merge'];
+
+  assert.equal(tabSplit.getAttribute('tabindex'), '0');
+  assert.equal(tabVerify.getAttribute('tabindex'), '-1');
+  assert.equal(tabMerge.getAttribute('tabindex'), '-1');
+
+  // ArrowDown: Split -> Verify -> Merge -> Split (wrap).
+  await tabSplit.trigger('keydown', { key: 'ArrowDown' });
+  assert.equal(tabVerify.getAttribute('aria-selected'), 'true');
+  assert.equal(tabVerify.getAttribute('tabindex'), '0');
+  assert.equal(tabSplit.getAttribute('tabindex'), '-1');
+  assert.equal(tabVerify.focused, true);
+  assert.equal(dom.el['panel-verify'].hidden, false);
+  assert.equal(dom.el['panel-verify'].inert, false);
+  assert.equal(dom.el['panel-split'].hidden, true);
+  assert.equal(dom.el['panel-split'].inert, true);
+
+  await tabVerify.trigger('keydown', { key: 'ArrowDown' });
+  assert.equal(tabMerge.getAttribute('aria-selected'), 'true');
+  assert.equal(tabMerge.getAttribute('tabindex'), '0');
+  assert.equal(tabVerify.getAttribute('tabindex'), '-1');
+  assert.equal(tabMerge.focused, true);
+  assert.equal(dom.el['panel-merge'].hidden, false);
+
+  await tabMerge.trigger('keydown', { key: 'ArrowDown' });
+  assert.equal(tabSplit.getAttribute('aria-selected'), 'true');
+  assert.equal(tabSplit.getAttribute('tabindex'), '0');
+  assert.equal(tabMerge.getAttribute('tabindex'), '-1');
+  assert.equal(tabSplit.focused, true);
+
+  // ArrowUp from Split wraps back to Merge.
+  tabMerge.focused = false;
+  await tabSplit.trigger('keydown', { key: 'ArrowUp' });
+  assert.equal(tabMerge.getAttribute('aria-selected'), 'true');
+  assert.equal(tabMerge.getAttribute('tabindex'), '0');
+  assert.equal(tabMerge.focused, true);
+
+  // Locked during active Verify job -> Up/Down cannot switch tabs or refocus.
+  await tabMerge.trigger('keydown', { key: 'ArrowUp' }); // Merge -> Verify
+  dom.el['verify-bundle-path'].value = '/work/bundle.chunks';
+  const runningVerify = dom.el['verify-submit'].trigger('click');
+  tabMerge.focused = false;
+  await tabVerify.trigger('keydown', { key: 'ArrowDown' });
+  assert.equal(tabVerify.getAttribute('aria-selected'), 'true');
+  assert.equal(tabVerify.getAttribute('tabindex'), '0');
+  assert.equal(tabMerge.focused, false);
+
+  verifyDeferred.resolve({ bundle_path: '/work/bundle.chunks' });
+  await runningVerify;
+
+  // Remove returns focus to each card's Browse button.
+  dom.el['split-input-path'].value = '/work/a.bin';
+  await dom.el['split-input-path'].trigger('input');
+  dom.el['split-pick-input'].focused = false;
+  await dom.el['split-clear-input'].trigger('click');
+  assert.equal(dom.el['split-clear-input'].hidden, true);
+  assert.equal(dom.el['split-pick-input'].focused, true);
+
+  dom.el['verify-bundle-path'].value = '/work/b.chunks';
+  await dom.el['verify-bundle-path'].trigger('input');
+  dom.el['verify-pick-bundle'].focused = false;
+  await dom.el['verify-clear-bundle'].trigger('click');
+  assert.equal(dom.el['verify-clear-bundle'].hidden, true);
+  assert.equal(dom.el['verify-pick-bundle'].focused, true);
+
+  dom.el['merge-bundle-path'].value = '/work/c.chunks';
+  await dom.el['merge-bundle-path'].trigger('input');
+  dom.el['merge-pick-bundle'].focused = false;
+  await dom.el['merge-clear-bundle'].trigger('click');
+  assert.equal(dom.el['merge-clear-bundle'].hidden, true);
+  assert.equal(dom.el['merge-pick-bundle'].focused, true);
+
+  // Locked during shutdown -> Up/Down cannot switch tabs.
+  tauri.emitEvent('cancelling-on-close');
+  tabMerge.focused = false;
+  await tabVerify.trigger('keydown', { key: 'ArrowDown' });
+  assert.equal(tabVerify.getAttribute('aria-selected'), 'true');
+  assert.equal(tabMerge.focused, false);
+});
+
+test('source-card basename treats POSIX backslashes literally, trims Windows trailing separators, and keeps exact IPC paths', async () => {
+  const invoked = [];
+  const dom = createFakeDom();
+  const tauri = createFakeTauri({
+    invoke: async (cmd, args) => {
+      invoked.push({ cmd, args });
+      if (cmd === 'run_verify') {
+        return { bundle_path: args.bundlePath };
+      }
+      return { bundle_path: `${args.inputPath}.chunks`, reused_chunks: 0 };
+    },
+  });
+
+  app.mountUi({ document: dom.doc, window: dom.win, tauri });
+
+  // POSIX path containing literal backslash.
+  dom.el['split-input-path'].value = '/tmp/daily\\backup.chunks';
+  await dom.el['split-input-path'].trigger('input');
+  assert.equal(dom.el['split-source-title'].textContent, 'daily\\backup.chunks');
+  assert.equal(dom.el['split-input-path'].value, '/tmp/daily\\backup.chunks');
+  await dom.el['split-submit'].trigger('click');
+  assert.equal(invoked[0].args.inputPath, '/tmp/daily\\backup.chunks');
+
+  // Windows path with trailing separator.
+  await dom.el['tab-verify'].trigger('click');
+  dom.el['verify-bundle-path'].value = 'C:\\work\\bundle.chunks\\';
+  await dom.el['verify-bundle-path'].trigger('input');
+  assert.equal(dom.el['verify-bundle-title'].textContent, 'bundle.chunks');
+  assert.equal(dom.el['verify-bundle-path'].value, 'C:\\work\\bundle.chunks\\');
+  await dom.el['verify-submit'].trigger('click');
+  assert.equal(invoked[1].args.bundlePath, 'C:\\work\\bundle.chunks\\');
 });
