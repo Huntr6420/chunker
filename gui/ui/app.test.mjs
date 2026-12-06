@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -252,22 +253,64 @@ function createDeferred() {
   return { promise, resolve, reject };
 }
 
-function createFakeDom() {
+function createFakeDom(domOpts = {}) {
   const byId = new Map();
   const byClass = new Map();
+  const styleProps = (el) => {
+    const map = new Map();
+    return {
+      colorScheme: '',
+      width: '',
+      setProperty(k, v) {
+        map.set(k, String(v));
+      },
+      getPropertyValue(k) {
+        return map.get(k) || '';
+      },
+      snapshot() {
+        return Object.fromEntries(map.entries());
+      },
+    };
+  };
 
   function makeElement(id, classes = [], dataset = {}) {
     const classSet = new Set(classes);
     const listeners = new Map();
     const attrs = new Map();
+    const animations = [];
     const el = {
       id,
       value: '',
       disabled: false,
       hidden: false,
+      inert: false,
       textContent: '',
       className: classes.join(' '),
       dataset: { ...dataset },
+      animations,
+      style: null,
+      focused: false,
+      focus() {
+        el.focused = true;
+      },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: 400, height: 300 };
+      },
+      animate(keyframes, opts) {
+        let cancelled = false;
+        const anim = {
+          keyframes,
+          opts,
+          cancel() {
+            cancelled = true;
+          },
+          get cancelled() {
+            return cancelled;
+          },
+        };
+        animations.push(anim);
+        return anim;
+      },
       classList: {
         toggle(cls, force) {
           const on = force !== undefined ? Boolean(force) : !classSet.has(cls);
@@ -295,13 +338,14 @@ function createFakeDom() {
         }
         listeners.get(type).push(fn);
       },
-      async trigger(type) {
+      async trigger(type, extra = {}) {
         const handlers = listeners.get(type) || [];
         for (const fn of handlers) {
-          await fn({ target: el });
+          await fn({ target: el, preventDefault() {}, ...extra });
         }
       },
     };
+    el.style = styleProps(el);
     if (id) {
       byId.set(id, el);
     }
@@ -316,9 +360,13 @@ function createFakeDom() {
 
   for (const tab of ['split', 'verify', 'merge']) {
     makeElement(`tab-${tab}`, ['tab-button'], { tab });
-    const panel = makeElement(`panel-${tab}`, ['tab-panel'], { panel: tab });
+    const panel = makeElement(`panel-${tab}`, ['tab-panel', 'cp-pane'], { panel: tab });
     panel.hidden = tab !== 'split';
+    panel.inert = tab !== 'split';
   }
+  makeElement('status-panel', ['status-panel', 'cp-pane']);
+  const appearanceSelect = makeElement('appearance-select');
+  appearanceSelect.value = 'system';
 
   for (const id of [
     'split-input-path',
@@ -341,6 +389,10 @@ function createFakeDom() {
     'status-chunks',
     'status-bytes',
     'status-progress',
+    'status-progress-fill',
+    'status-percent',
+    'status-phase-label',
+    'status-result-title',
     'status-message',
     'status-reuse',
   ]) {
@@ -349,8 +401,78 @@ function createFakeDom() {
   const chunkSizeEl = makeElement('split-chunk-size');
   chunkSizeEl.value = '500';
 
+  const docRoot = makeElement('doc-root');
   const winListeners = new Map();
+  let nextFrameId = 1;
+  const frameQueue = new Map();
+  const cancelledFrames = [];
+  const mediaMap = {
+    '(prefers-color-scheme: dark)': Boolean(domOpts.osDark),
+    '(prefers-reduced-motion: reduce)': Boolean(domOpts.reducedMotion),
+    '(hover: hover) and (prefers-reduced-motion: no-preference)':
+      domOpts.hover !== undefined ? Boolean(domOpts.hover) : !domOpts.reducedMotion,
+  };
+  const mqlListeners = new Map();
+  const storageMap = new Map(Object.entries(domOpts.initialStorage || {}));
+  const localStorage = domOpts.storage || {
+    getItem(k) {
+      return storageMap.has(k) ? storageMap.get(k) : null;
+    },
+    setItem(k, v) {
+      storageMap.set(k, String(v));
+    },
+  };
+
   const win = {
+    localStorage,
+    requestAnimationFrame(cb) {
+      const id = nextFrameId++;
+      frameQueue.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      cancelledFrames.push(id);
+      frameQueue.delete(id);
+    },
+    flushNextFrame() {
+      const first = frameQueue.entries().next();
+      if (first.done) return false;
+      const [id, cb] = first.value;
+      frameQueue.delete(id);
+      cb();
+      return true;
+    },
+    pendingFrameCount() {
+      return frameQueue.size;
+    },
+    cancelledFrames,
+    matchMedia(query) {
+      if (!mqlListeners.has(query)) {
+        mqlListeners.set(query, []);
+      }
+      return {
+        media: query,
+        get matches() {
+          return Boolean(mediaMap[query]);
+        },
+        addEventListener(type, fn) {
+          if (type === 'change') {
+            mqlListeners.get(query).push(fn);
+          }
+        },
+        removeEventListener(type, fn) {
+          const list = mqlListeners.get(query) || [];
+          const idx = list.indexOf(fn);
+          if (idx >= 0) list.splice(idx, 1);
+        },
+      };
+    },
+    setMediaMatch(query, value) {
+      mediaMap[query] = Boolean(value);
+      for (const fn of mqlListeners.get(query) || []) {
+        fn({ media: query, matches: Boolean(value) });
+      }
+    },
     addEventListener(type, fn) {
       if (!winListeners.has(type)) {
         winListeners.set(type, []);
@@ -365,6 +487,7 @@ function createFakeDom() {
   };
 
   const doc = {
+    documentElement: docRoot,
     getElementById(id) {
       return byId.get(id) || null;
     },
@@ -374,7 +497,7 @@ function createFakeDom() {
     },
   };
 
-  return { doc, win, el: Object.fromEntries(byId.entries()) };
+  return { doc, win, el: Object.fromEntries(byId.entries()), storageMap };
 }
 
 function createFakeTauri(overrides = {}) {
@@ -899,4 +1022,466 @@ test('zero Split size preserves a pending picker', async () => {
   await pendingPick;
 
   assert.equal(el['split-output-dir'].value, '/selected/after_invalid.bin ');
+});
+
+test('appearance defaults to System on missing or invalid storage, persists explicit choices, and follows live OS changes in System mode', async () => {
+  // 1. Missing stored value -> system; invalid stored value -> system; follows OS changes.
+  const dom1 = createFakeDom({
+    osDark: false,
+    initialStorage: { 'chunker.appearance': 'neon-invalid' },
+  });
+  app.mountUi({ document: dom1.doc, window: dom1.win, tauri: createFakeTauri() });
+
+  assert.equal(dom1.el['appearance-select'].value, 'system');
+  assert.equal(dom1.doc.documentElement.dataset.appearance, 'system');
+  assert.equal(dom1.doc.documentElement.dataset.resolvedAppearance, 'light');
+
+  dom1.win.setMediaMatch('(prefers-color-scheme: dark)', true);
+  assert.equal(dom1.doc.documentElement.dataset.resolvedAppearance, 'dark');
+
+  // 2. Explicit dark choice persists and ignores OS changes to light.
+  dom1.el['appearance-select'].value = 'dark';
+  await dom1.el['appearance-select'].trigger('change');
+  assert.equal(dom1.doc.documentElement.dataset.appearance, 'dark');
+  assert.equal(dom1.doc.documentElement.dataset.resolvedAppearance, 'dark');
+  assert.equal(dom1.storageMap.get('chunker.appearance'), 'dark');
+
+  dom1.win.setMediaMatch('(prefers-color-scheme: dark)', false);
+  assert.equal(dom1.doc.documentElement.dataset.resolvedAppearance, 'dark');
+
+  // 3. Fresh mount restores stored dark choice cleanly.
+  const dom2 = createFakeDom({
+    osDark: false,
+    initialStorage: Object.fromEntries(dom1.storageMap.entries()),
+  });
+  app.mountUi({ document: dom2.doc, window: dom2.win, tauri: createFakeTauri() });
+  assert.equal(dom2.el['appearance-select'].value, 'dark');
+  assert.equal(dom2.doc.documentElement.dataset.appearance, 'dark');
+  assert.equal(dom2.doc.documentElement.dataset.resolvedAppearance, 'dark');
+
+  // 4. Switching back to system resumes tracking OS scheme.
+  dom2.el['appearance-select'].value = 'system';
+  await dom2.el['appearance-select'].trigger('change');
+  assert.equal(dom2.doc.documentElement.dataset.appearance, 'system');
+  assert.equal(dom2.doc.documentElement.dataset.resolvedAppearance, 'light');
+  dom2.win.setMediaMatch('(prefers-color-scheme: dark)', true);
+  assert.equal(dom2.doc.documentElement.dataset.resolvedAppearance, 'dark');
+});
+
+test('appearance changes during active job preserve job, inputs, and tab without Tauri calls, and recover when storage throws', async () => {
+  const verifyDeferred = createDeferred();
+  let invokeCalls = 0;
+  let capturedProgressChannel = null;
+  const throwingStorage = {
+    getItem() {
+      throw new Error('storage read blocked');
+    },
+    setItem() {
+      throw new Error('storage write blocked');
+    },
+  };
+  const dom = createFakeDom({
+    osDark: false,
+    storage: throwingStorage,
+  });
+  const tauri = createFakeTauri({
+    invoke: async (cmd, args) => {
+      invokeCalls += 1;
+      assert.equal(cmd, 'run_verify');
+      capturedProgressChannel = args.onProgress;
+      return verifyDeferred.promise;
+    },
+  });
+
+  app.mountUi({ document: dom.doc, window: dom.win, tauri });
+  assert.equal(dom.el['appearance-select'].value, 'system');
+
+  await dom.el['tab-verify'].trigger('click');
+  dom.el['split-input-path'].value = '/keep/path.bin';
+  dom.el['verify-bundle-path'].value = '/work/bundle.chunks';
+  const runningVerify = dom.el['verify-submit'].trigger('click');
+
+  assert.equal(invokeCalls, 1);
+  assert.ok(capturedProgressChannel, 'expected onProgress channel passed to run_verify');
+  assert.equal(dom.el['status-badge'].textContent, 'Verify');
+  assert.equal(dom.el['verify-submit'].disabled, true);
+  assert.equal(dom.el['cancel-button'].disabled, false);
+  assert.equal(dom.el['appearance-select'].disabled, false);
+
+  // 1. Mid-operation progress update -> verify metrics, test OS change in System mode, then switch System -> Dark.
+  capturedProgressChannel.onmessage({
+    total_chunks: 10,
+    current_chunk: 4,
+    total_bytes: 1000,
+    bytes_processed: 500,
+  });
+  assert.equal(dom.el['status-percent'].textContent, '50%');
+  assert.equal(dom.el['status-progress'].value, 50);
+  assert.equal(dom.el['status-progress-fill'].style.width, '50%');
+  assert.equal(dom.el['status-chunks'].textContent, '5 / 10 chunks');
+  assert.equal(dom.el['status-bytes'].textContent, '500 bytes / 1000 bytes');
+
+  dom.win.setMediaMatch('(prefers-color-scheme: dark)', true);
+  assert.equal(dom.el['appearance-select'].value, 'system');
+  assert.equal(dom.doc.documentElement.dataset.appearance, 'system');
+  assert.equal(dom.doc.documentElement.dataset.resolvedAppearance, 'dark');
+  assert.equal(dom.el['status-percent'].textContent, '50%');
+  assert.equal(dom.el['status-progress'].value, 50);
+  assert.equal(dom.el['status-progress-fill'].style.width, '50%');
+  assert.equal(dom.el['status-chunks'].textContent, '5 / 10 chunks');
+  assert.equal(dom.el['status-bytes'].textContent, '500 bytes / 1000 bytes');
+  assert.equal(dom.el['status-badge'].textContent, 'Verify');
+  assert.equal(dom.el['split-input-path'].value, '/keep/path.bin');
+  assert.equal(dom.el['verify-bundle-path'].value, '/work/bundle.chunks');
+  assert.equal(dom.el['panel-verify'].hidden, false);
+  assert.equal(dom.el['panel-verify'].inert, false);
+  assert.equal(dom.el['verify-submit'].disabled, true);
+  assert.equal(dom.el['cancel-button'].disabled, false);
+  assert.equal(dom.el['appearance-select'].disabled, false);
+  assert.equal(invokeCalls, 1);
+
+  dom.el['appearance-select'].value = 'dark';
+  await dom.el['appearance-select'].trigger('change');
+
+  assert.equal(dom.doc.documentElement.dataset.appearance, 'dark');
+  assert.equal(dom.doc.documentElement.dataset.resolvedAppearance, 'dark');
+  assert.equal(dom.el['status-percent'].textContent, '50%');
+  assert.equal(dom.el['status-progress'].value, 50);
+  assert.equal(dom.el['status-progress-fill'].style.width, '50%');
+  assert.equal(dom.el['status-chunks'].textContent, '5 / 10 chunks');
+  assert.equal(dom.el['status-bytes'].textContent, '500 bytes / 1000 bytes');
+  assert.equal(dom.el['status-badge'].textContent, 'Verify');
+  assert.equal(dom.el['split-input-path'].value, '/keep/path.bin');
+  assert.equal(dom.el['verify-bundle-path'].value, '/work/bundle.chunks');
+  assert.equal(dom.el['panel-verify'].hidden, false);
+  assert.equal(dom.el['verify-submit'].disabled, true);
+  assert.equal(dom.el['cancel-button'].disabled, false);
+  assert.equal(dom.el['appearance-select'].disabled, false);
+  assert.equal(invokeCalls, 1);
+
+  // 2. Finalizing progress update while Verify still pending -> verify values, then switch Dark -> Light.
+  capturedProgressChannel.onmessage({
+    total_chunks: 10,
+    current_chunk: 9,
+    total_bytes: 1000,
+    bytes_processed: 1000,
+  });
+  assert.equal(dom.el['status-badge'].textContent, 'Finalizing');
+  assert.equal(dom.el['status-percent'].textContent, '100%');
+  assert.equal(dom.el['status-progress'].value, 100);
+  assert.equal(dom.el['status-progress-fill'].style.width, '100%');
+  assert.equal(dom.el['status-chunks'].textContent, '10 / 10 chunks');
+  assert.equal(dom.el['status-bytes'].textContent, '1000 bytes / 1000 bytes');
+
+  dom.el['appearance-select'].value = 'light';
+  await dom.el['appearance-select'].trigger('change');
+
+  assert.equal(dom.doc.documentElement.dataset.appearance, 'light');
+  assert.equal(dom.doc.documentElement.dataset.resolvedAppearance, 'light');
+  assert.equal(dom.el['status-badge'].textContent, 'Finalizing');
+  assert.equal(dom.el['status-percent'].textContent, '100%');
+  assert.equal(dom.el['status-progress'].value, 100);
+  assert.equal(dom.el['status-progress-fill'].style.width, '100%');
+  assert.equal(dom.el['status-chunks'].textContent, '10 / 10 chunks');
+  assert.equal(dom.el['status-bytes'].textContent, '1000 bytes / 1000 bytes');
+  assert.equal(dom.el['split-input-path'].value, '/keep/path.bin');
+  assert.equal(dom.el['verify-bundle-path'].value, '/work/bundle.chunks');
+  assert.equal(dom.el['panel-verify'].hidden, false);
+  assert.equal(dom.el['verify-submit'].disabled, true);
+  assert.equal(dom.el['cancel-button'].disabled, false);
+  assert.equal(dom.el['appearance-select'].disabled, false);
+  assert.equal(invokeCalls, 1);
+
+  // 3. Verify completes cleanly.
+  verifyDeferred.resolve({ bundle_path: '/work/bundle.chunks' });
+  await runningVerify;
+  assert.equal(dom.el['status-badge'].textContent, 'Completed');
+  assert.equal(dom.el['status-message'].textContent, 'Verified bundle: /work/bundle.chunks');
+});
+
+test('tab transitions keep inactive panels hidden and inert, retain latest result, cancel superseded animations, and respect reduced motion', async () => {
+  // 1. Standard motion: visible/inert sync, result retention, and animation cancellation on rapid switch.
+  const dom = createFakeDom({ reducedMotion: false });
+  const tauri = createFakeTauri({
+    invoke: async (_cmd, args) => ({ bundle_path: args.bundlePath }),
+  });
+  app.mountUi({ document: dom.doc, window: dom.win, tauri });
+
+  dom.el['verify-bundle-path'].value = '/work/sample.chunks';
+  await dom.el['tab-verify'].trigger('click');
+  assert.equal(dom.el['tab-verify'].getAttribute('aria-selected'), 'true');
+  assert.equal(dom.el['panel-verify'].hidden, false);
+  assert.equal(dom.el['panel-verify'].inert, false);
+  assert.equal(dom.el['panel-split'].hidden, true);
+  assert.equal(dom.el['panel-split'].inert, true);
+  assert.equal(dom.el['panel-verify'].animations.length, 1);
+  const verifyAnim = dom.el['panel-verify'].animations[0];
+  assert.equal(verifyAnim.opts.duration, 150);
+
+  await dom.el['verify-submit'].trigger('click');
+  assert.equal(dom.el['status-badge'].textContent, 'Completed');
+  assert.equal(dom.el['status-message'].textContent, 'Verified bundle: /work/sample.chunks');
+
+  // Rapid switch: Verify -> Merge -> Split cancels the Verify and Merge animations while retaining result.
+  await dom.el['tab-merge'].trigger('click');
+  assert.equal(verifyAnim.cancelled, true);
+  const mergeAnim = dom.el['panel-merge'].animations[0];
+  assert.equal(mergeAnim.cancelled, false);
+
+  await dom.el['tab-split'].trigger('click');
+  assert.equal(mergeAnim.cancelled, true);
+  assert.equal(dom.el['panel-split'].animations.length, 1);
+  assert.equal(dom.el['panel-split'].animations[0].cancelled, false);
+  assert.equal(dom.el['panel-split'].hidden, false);
+  assert.equal(dom.el['panel-split'].inert, false);
+  assert.equal(dom.el['panel-merge'].hidden, true);
+  assert.equal(dom.el['panel-merge'].inert, true);
+  assert.equal(dom.el['status-badge'].textContent, 'Completed');
+  assert.equal(dom.el['status-message'].textContent, 'Verified bundle: /work/sample.chunks');
+
+  // 2. Reduced motion: instant switch starts zero animations.
+  const domReduced = createFakeDom({ reducedMotion: true });
+  app.mountUi({ document: domReduced.doc, window: domReduced.win, tauri: createFakeTauri() });
+  await domReduced.el['tab-verify'].trigger('click');
+  assert.equal(domReduced.el['panel-verify'].hidden, false);
+  assert.equal(domReduced.el['panel-verify'].inert, false);
+  assert.equal(domReduced.el['panel-verify'].animations.length, 0);
+});
+
+test('pointer glow coalesces updates to one animation frame, resets on leave without restoring stale position, and skips when reduced motion is active', async () => {
+  // 1. Coalesce rapid pointermove events to one rAF update using latest coordinates.
+  const dom = createFakeDom({ reducedMotion: false, hover: true });
+  app.mountUi({ document: dom.doc, window: dom.win, tauri: createFakeTauri() });
+  const pane = dom.el['panel-split'];
+
+  await pane.trigger('pointermove', { clientX: 40, clientY: 30 });
+  await pane.trigger('pointermove', { clientX: 200, clientY: 150 });
+  await pane.trigger('pointermove', { clientX: 300, clientY: 225 });
+  assert.equal(dom.win.pendingFrameCount(), 1);
+  assert.equal(pane.style.getPropertyValue('--mx'), '');
+
+  assert.equal(dom.win.flushNextFrame(), true);
+  assert.equal(dom.win.pendingFrameCount(), 0);
+  assert.equal(pane.style.getPropertyValue('--mx'), '75%');
+  assert.equal(pane.style.getPropertyValue('--my'), '75%');
+  assert.equal(pane.style.getPropertyValue('--dx'), '-2px');
+  assert.equal(pane.style.getPropertyValue('--dy'), '-2px');
+
+  // 2. Queued update cancelled & cleared on pointerleave, never restores stale position.
+  await pane.trigger('pointermove', { clientX: 100, clientY: 60 });
+  assert.equal(dom.win.pendingFrameCount(), 1);
+  await pane.trigger('pointerleave');
+  assert.equal(dom.win.pendingFrameCount(), 0);
+  assert.equal(dom.win.cancelledFrames.length, 1);
+  assert.equal(pane.style.getPropertyValue('--dx'), '0px');
+  assert.equal(pane.style.getPropertyValue('--dy'), '0px');
+  assert.equal(pane.style.getPropertyValue('--mx'), '50%');
+  assert.equal(pane.style.getPropertyValue('--my'), '50%');
+
+  // 3. Reduced motion schedules no frames and keeps controls functional.
+  const domReduced = createFakeDom({ reducedMotion: true, hover: false });
+  app.mountUi({ document: domReduced.doc, window: domReduced.win, tauri: createFakeTauri() });
+  await domReduced.el['panel-split'].trigger('pointermove', { clientX: 120, clientY: 90 });
+  assert.equal(domReduced.win.pendingFrameCount(), 0);
+});
+
+function trackPropertyWrites(obj, prop) {
+  let current = obj[prop];
+  let writes = 0;
+  Object.defineProperty(obj, prop, {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return current;
+    },
+    set(next) {
+      writes += 1;
+      current = next;
+    },
+  });
+  return {
+    count: () => writes,
+  };
+}
+
+test('result live region skips redundant DOM writes during progress and updates once on phase change', async () => {
+  const verifyDeferred = createDeferred();
+  let capturedProgressChannel = null;
+  const dom = createFakeDom();
+  const tauri = createFakeTauri({
+    invoke: async (cmd, args) => {
+      assert.equal(cmd, 'run_verify');
+      capturedProgressChannel = args.onProgress;
+      return verifyDeferred.promise;
+    },
+  });
+
+  app.mountUi({ document: dom.doc, window: dom.win, tauri });
+  await dom.el['tab-verify'].trigger('click');
+  dom.el['verify-bundle-path'].value = '/work/live.chunks';
+  const runningVerify = dom.el['verify-submit'].trigger('click');
+
+  assert.equal(dom.el['status-result-title'].textContent, 'Verify running');
+  assert.equal(dom.el['status-message'].textContent, 'Verify in progress...');
+  assert.equal(dom.el['status-reuse'].textContent, '');
+  assert.equal(dom.el['status-reuse'].hidden, true);
+
+  const titleWrites = trackPropertyWrites(dom.el['status-result-title'], 'textContent');
+  const messageWrites = trackPropertyWrites(dom.el['status-message'], 'textContent');
+  const reuseTextWrites = trackPropertyWrites(dom.el['status-reuse'], 'textContent');
+  const reuseHiddenWrites = trackPropertyWrites(dom.el['status-reuse'], 'hidden');
+
+  for (let step = 1; step <= 10; step += 1) {
+    capturedProgressChannel.onmessage({
+      total_chunks: 20,
+      current_chunk: step - 1,
+      total_bytes: 1000,
+      bytes_processed: step * 50,
+    });
+    assert.equal(dom.el['status-progress'].value, step * 5);
+    assert.equal(dom.el['status-progress-fill'].style.width, `${step * 5}%`);
+    assert.equal(dom.el['status-percent'].textContent, `${step * 5}%`);
+    assert.equal(dom.el['status-chunks'].textContent, `${step} / 20 chunks`);
+    assert.equal(dom.el['status-bytes'].textContent, `${step * 50} bytes / 1000 bytes`);
+  }
+
+  assert.equal(titleWrites.count(), 0);
+  assert.equal(messageWrites.count(), 0);
+  assert.equal(reuseTextWrites.count(), 0);
+  assert.equal(reuseHiddenWrites.count(), 0);
+
+  capturedProgressChannel.onmessage({
+    total_chunks: 20,
+    current_chunk: 19,
+    total_bytes: 1000,
+    bytes_processed: 1000,
+  });
+  assert.equal(dom.el['status-badge'].textContent, 'Finalizing');
+  assert.equal(dom.el['status-result-title'].textContent, 'Finishing operation');
+  assert.equal(dom.el['status-message'].textContent, 'Finalizing verification and file output...');
+  assert.equal(titleWrites.count(), 1);
+  assert.equal(messageWrites.count(), 1);
+  assert.equal(reuseTextWrites.count(), 0);
+  assert.equal(reuseHiddenWrites.count(), 0);
+
+  verifyDeferred.resolve({ bundle_path: '/work/live.chunks' });
+  await runningVerify;
+  assert.equal(dom.el['status-badge'].textContent, 'Completed');
+  assert.equal(dom.el['status-result-title'].textContent, 'Complete');
+  assert.equal(dom.el['status-message'].textContent, 'Verified bundle: /work/live.chunks');
+  assert.equal(titleWrites.count(), 2);
+  assert.equal(messageWrites.count(), 2);
+  assert.equal(reuseTextWrites.count(), 0);
+  assert.equal(reuseHiddenWrites.count(), 0);
+});
+
+test('pointer glow honors live reduced-motion changes, cancels queued frames, and resumes when re-enabled', async () => {
+  const pointerMediaQuery = '(hover: hover) and (prefers-reduced-motion: no-preference)';
+  const dom = createFakeDom({ reducedMotion: false, hover: true });
+  app.mountUi({ document: dom.doc, window: dom.win, tauri: createFakeTauri() });
+  const pane = dom.el['panel-split'];
+
+  // Establish nonzero glow and shadow offsets.
+  await pane.trigger('pointermove', { clientX: 300, clientY: 225 });
+  assert.equal(dom.win.pendingFrameCount(), 1);
+  assert.equal(dom.win.flushNextFrame(), true);
+  assert.equal(pane.style.getPropertyValue('--dx'), '-2px');
+  assert.equal(pane.style.getPropertyValue('--dy'), '-2px');
+  assert.equal(pane.style.getPropertyValue('--mx'), '75%');
+  assert.equal(pane.style.getPropertyValue('--my'), '75%');
+
+  // Queue another pointer update, then disable pointer effects via reduced motion before flush.
+  await pane.trigger('pointermove', { clientX: 80, clientY: 60 });
+  assert.equal(dom.win.pendingFrameCount(), 1);
+  dom.win.setMediaMatch(pointerMediaQuery, false);
+
+  assert.equal(dom.win.pendingFrameCount(), 0);
+  assert.equal(dom.win.cancelledFrames.length, 1);
+  assert.equal(pane.style.getPropertyValue('--dx'), '0px');
+  assert.equal(pane.style.getPropertyValue('--dy'), '0px');
+  assert.equal(pane.style.getPropertyValue('--mx'), '50%');
+  assert.equal(pane.style.getPropertyValue('--my'), '50%');
+  assert.equal(dom.win.flushNextFrame(), false);
+  assert.equal(pane.style.getPropertyValue('--dx'), '0px');
+  assert.equal(pane.style.getPropertyValue('--dy'), '0px');
+
+  // Further movement schedules no frame while reduced motion stays active.
+  await pane.trigger('pointermove', { clientX: 120, clientY: 90 });
+  assert.equal(dom.win.pendingFrameCount(), 0);
+
+  // Re-enabling motion on a hover-capable device restores pointer effects on next move.
+  dom.win.setMediaMatch(pointerMediaQuery, true);
+  await pane.trigger('pointermove', { clientX: 300, clientY: 225 });
+  assert.equal(dom.win.pendingFrameCount(), 1);
+  assert.equal(dom.win.flushNextFrame(), true);
+  assert.equal(pane.style.getPropertyValue('--dx'), '-2px');
+  assert.equal(pane.style.getPropertyValue('--dy'), '-2px');
+  assert.equal(pane.style.getPropertyValue('--mx'), '75%');
+  assert.equal(pane.style.getPropertyValue('--my'), '75%');
+
+  // Teardown detaches media listeners cleanly.
+  await pane.trigger('pointermove', { clientX: 100, clientY: 75 });
+  dom.win.trigger('pagehide');
+  const cancelledAtPagehide = dom.win.cancelledFrames.length;
+  dom.win.setMediaMatch(pointerMediaQuery, false);
+  assert.equal(dom.win.cancelledFrames.length, cancelledAtPagehide);
+});
+
+test('real index.html enforces accessibility markup, initial panel state, and external-only assets', () => {
+  const htmlUrl = new URL('./index.html', import.meta.url);
+  const cssUrl = new URL('./styles.css', import.meta.url);
+  const jsUrl = new URL('./app.js', import.meta.url);
+  const html = readFileSync(htmlUrl, 'utf8');
+
+  assert.equal(existsSync(cssUrl), true);
+  assert.equal(existsSync(jsUrl), true);
+  assert.ok(readFileSync(cssUrl, 'utf8').length > 0);
+  assert.ok(readFileSync(jsUrl, 'utf8').length > 0);
+
+  const progressMatch = html.match(/<progress\b[^>]*\bid="status-progress"[^>]*>/i);
+  assert.ok(progressMatch, 'expected #status-progress element in index.html');
+  assert.match(progressMatch[0], /\baria-label="Operation progress"/);
+
+  const statusPanelMatch = html.match(/<aside\b[^>]*\bid="status-panel"[^>]*>/i);
+  assert.ok(statusPanelMatch, 'expected #status-panel element in index.html');
+  assert.equal(/\baria-live\s*=/i.test(statusPanelMatch[0]), false);
+
+  const roleStatusMatches = html.match(/\brole\s*=\s*(["'])status\1/gi) || [];
+  assert.equal(roleStatusMatches.length, 1);
+
+  for (const panelId of ['panel-verify', 'panel-merge']) {
+    const panelMatch = html.match(new RegExp(`<section\\b[^>]*\\bid="${panelId}"[^>]*>`, 'i'));
+    assert.ok(panelMatch, `expected #${panelId} section in index.html`);
+    assert.match(panelMatch[0], /\bhidden\b/i);
+    assert.match(panelMatch[0], /\binert\b/i);
+  }
+
+  assert.equal(/\sstyle\s*=/i.test(html), false, 'index.html must not contain inline style attributes');
+  assert.equal(/<style[\s>]/i.test(html), false, 'index.html must not contain <style> blocks');
+
+  const stylesheetMatches = [...html.matchAll(/<link\b[^>]*\brel="stylesheet"[^>]*>/gi)];
+  assert.equal(stylesheetMatches.length, 1);
+  assert.match(stylesheetMatches[0][0], /\bhref="styles\.css"/);
+
+  const scriptMatches = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  assert.equal(scriptMatches.length, 1);
+  assert.match(scriptMatches[0][1], /\bsrc="app\.js"/);
+  assert.equal(scriptMatches[0][2].trim(), '', 'index.html must not contain inline script content');
+});
+
+test('successful split with reused chunks shows the reuse line', async () => {
+  const dom = createFakeDom();
+  const tauri = createFakeTauri({
+    invoke: async (command) => {
+      assert.equal(command, 'run_split');
+      return { bundle_path: '/tmp/input.chunks', reused_chunks: 3 };
+    },
+  });
+  app.mountUi({ document: dom.doc, window: dom.win, tauri });
+  dom.el['split-input-path'].value = '/tmp/input';
+  await dom.el['split-submit'].trigger('click');
+
+  assert.equal(dom.el['status-badge'].textContent, 'Completed');
+  assert.equal(dom.el['status-reuse'].textContent, 'Reused chunks: 3');
+  assert.equal(dom.el['status-reuse'].hidden, false);
 });

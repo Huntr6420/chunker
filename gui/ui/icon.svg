@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512" role="img" aria-label="Chunker icon">
+  <rect x="0" y="0" width="100" height="100" rx="22" ry="22" fill="#5145cd"/>
+  <!-- Folded-corner file outline matching option A (including .ci-fold corner crease) -->
+  <path fill="#ffffff" fill-rule="evenodd" d="M 19 20 H 39.16 L 51 32.81 V 81 H 19 Z M 23.8 25.49 V 75.51 H 46.2 V 37.49 H 37.02 V 25.49 Z"/>
+  <polygon fill="#5145cd" points="42,25 47,30 42,30"/>
+  <!-- Three identical, evenly spaced outlined chunk squares -->
+  <path fill="#ffffff" fill-rule="evenodd" d="M 63.44 18 H 78.56 A 1.44 1.44 0 0 1 80 19.44 V 34.56 A 1.44 1.44 0 0 1 78.56 36 H 63.44 A 1.44 1.44 0 0 1 62 34.56 V 19.44 A 1.44 1.44 0 0 1 63.44 18 Z M 66.32 22.32 V 31.68 H 75.68 V 22.32 Z"/>
+  <path fill="#ffffff" fill-rule="evenodd" d="M 63.44 41 H 78.56 A 1.44 1.44 0 0 1 80 42.44 V 57.56 A 1.44 1.44 0 0 1 78.56 59 H 63.44 A 1.44 1.44 0 0 1 62 57.56 V 42.44 A 1.44 1.44 0 0 1 63.44 41 Z M 66.32 45.32 V 54.68 H 75.68 V 45.32 Z"/>
+  <path fill="#ffffff" fill-rule="evenodd" d="M 63.44 64 H 78.56 A 1.44 1.44 0 0 1 80 65.44 V 80.56 A 1.44 1.44 0 0 1 78.56 82 H 63.44 A 1.44 1.44 0 0 1 62 80.56 V 65.44 A 1.44 1.44 0 0 1 63.44 64 Z M 66.32 68.32 V 77.68 H 75.68 V 68.32 Z"/>
+</svg>
