@@ -8,16 +8,88 @@
     <script src="app.js" defer></script>
   </head>
   <body>
-    <div id="chunker-app" class="app-shell">
-      <header class="cp-brandbar">
-        <div class="cp-topline">
-          <div class="cp-brand">
-            <img class="cp-mark" src="icon.svg" width="32" height="32" alt="" aria-hidden="true" />
-            <span>chunker</span>
-          </div>
-          <div class="cp-appearance">
+    <div id="chunker-app" class="studio-shell">
+      <aside class="studio-sidebar" aria-label="Operations navigation">
+        <div class="studio-brand">
+          <img class="studio-mark" src="icon.svg" width="28" height="28" alt="" aria-hidden="true" />
+          <span class="studio-wordmark">chunker</span>
+        </div>
+
+        <nav class="studio-nav" role="tablist" aria-orientation="vertical" aria-label="File operations">
+          <button
+            id="tab-split"
+            class="studio-nav-item tab-button is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-split"
+            aria-label="Split"
+            tabindex="0"
+            data-tab="split"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="7" width="7" height="10" rx="1.5" />
+              <path d="M10 12h4M14 5v14" />
+              <rect x="17" y="3" width="4" height="4" rx="1" />
+              <rect x="17" y="10" width="4" height="4" rx="1" />
+              <rect x="17" y="17" width="4" height="4" rx="1" />
+            </svg>
+            <span class="studio-nav-label">Split</span>
+          </button>
+
+          <button
+            id="tab-verify"
+            class="studio-nav-item tab-button"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-verify"
+            aria-label="Verify"
+            tabindex="-1"
+            data-tab="verify"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3 4 6v6c0 4.5 3.4 7.7 8 9 4.6-1.3 8-4.5 8-9V6Z" />
+              <path d="m8.75 12 2.25 2.25 4.25-4.75" />
+            </svg>
+            <span class="studio-nav-label">Verify</span>
+          </button>
+
+          <button
+            id="tab-merge"
+            class="studio-nav-item tab-button"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-merge"
+            aria-label="Merge"
+            tabindex="-1"
+            data-tab="merge"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="5" height="5" rx="1" />
+              <rect x="3" y="10" width="5" height="5" rx="1" />
+              <path d="M8 5.5h4v7H8M12 9h4" />
+              <rect x="16" y="4" width="5" height="11" rx="1" />
+            </svg>
+            <span class="studio-nav-label">Merge</span>
+          </button>
+        </nav>
+
+        <div class="studio-sidefoot" aria-hidden="true">
+          <span class="studio-sidefoot-status">
+            <span class="studio-sidefoot-dot"></span>
+            <span>Local-first</span>
+          </span>
+          <span>Desktop utility</span>
+        </div>
+      </aside>
+
+      <main class="studio-workspace">
+        <div class="studio-topbar">
+          <div class="studio-appearance">
             <label for="appearance-select">Appearance</label>
-            <select id="appearance-select" class="cp-select">
+            <select id="appearance-select" class="studio-select">
               <option value="system" selected>System</option>
               <option value="light">Light</option>
               <option value="dark">Dark</option>
@@ -25,125 +97,159 @@
           </div>
         </div>
 
-        <nav class="cp-tabs" role="tablist" aria-label="File operations">
-          <button
-            id="tab-split"
-            class="cp-tab tab-button is-active"
-            type="button"
-            role="tab"
-            aria-selected="true"
-            aria-controls="panel-split"
-            data-tab="split"
-          >
-            <svg class="cp-tab-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="6" cy="6" r="3" />
-              <path d="M8.12 8.12 12 12" />
-              <path d="M20 4 8.12 15.88" />
-              <circle cx="6" cy="18" r="3" />
-              <path d="M14.8 14.8 20 20" />
-            </svg>
-            <span>Split</span>
-          </button>
-          <button
-            id="tab-verify"
-            class="cp-tab tab-button"
-            type="button"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-verify"
-            data-tab="verify"
-          >
-            <svg class="cp-tab-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
-              <path d="m9 12 2 2 4-4" />
-            </svg>
-            <span>Verify</span>
-          </button>
-          <button
-            id="tab-merge"
-            class="cp-tab tab-button"
-            type="button"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-merge"
-            data-tab="merge"
-          >
-            <svg class="cp-tab-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m8 6 4-4 4 4" />
-              <path d="M12 2v10.3a4 4 0 0 1-1.172 2.872L4 22" />
-              <path d="m20 22-5-5" />
-            </svg>
-            <span>Merge</span>
-          </button>
-        </nav>
-      </header>
-
-      <main class="cp-grid">
-        <div class="cp-form-stack">
+        <div class="studio-form-stack">
           <section
             id="panel-split"
-            class="cp-pane cp-form tab-panel"
+            class="studio-panel tab-panel"
             role="tabpanel"
             aria-labelledby="tab-split"
             data-panel="split"
           >
             <h1>Split a file</h1>
-            <p class="cp-intro">Turn a large file into a bundle of smaller chunks.</p>
-            <div class="cp-fields">
-              <div class="field-group">
-                <label for="split-input-path">Input file</label>
-                <div class="cp-path-row">
+            <p class="studio-intro">Divide large files into smaller, verifiable parts.</p>
+
+            <section id="split-source-card" class="studio-card studio-hero cp-pane" aria-label="Source file">
+              <div class="studio-hero-copy">
+                <div class="studio-source-label">
+                  <span class="studio-source-dot" aria-hidden="true"></span>
+                  <span>Source file</span>
+                </div>
+                <div id="split-source-title" class="studio-hero-title">Choose your file.</div>
+                <p id="split-source-meta" class="studio-hero-desc">
+                  Choose a file of any type to split into smaller parts.
+                </p>
+
+                <div class="studio-path-box">
+                  <label for="split-input-path" class="sr-only">Source file path</label>
                   <input
                     id="split-input-path"
-                    class="cp-path"
+                    class="cp-path studio-mono-input"
                     type="text"
-                    placeholder="Choose a file to split..."
+                    placeholder="Choose or type a file path..."
                     spellcheck="false"
                   />
-                  <button id="split-pick-input" type="button" class="cp-btn">Browse</button>
                 </div>
+
+                <div class="studio-hero-controls">
+                  <button id="split-pick-input" type="button" class="studio-btn">
+                    <span id="split-pick-input-label">Browse files</span>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M4 12h15m-5-5 5 5-5 5" />
+                    </svg>
+                  </button>
+                  <button id="split-clear-input" type="button" class="studio-plain" hidden>Remove</button>
+                </div>
+                <p class="studio-hero-hint">Native file picker · exact paths preserved</p>
               </div>
 
-              <div class="field-group">
-                <label for="split-output-dir">
-                  Output folder <span class="cp-optional">Optional</span>
-                </label>
-                <div class="cp-path-row cp-path-row-with-clear">
-                  <input
-                    id="split-output-dir"
-                    class="cp-path"
-                    type="text"
-                    placeholder="Same folder as input"
-                    spellcheck="false"
-                  />
-                  <button id="split-pick-output" type="button" class="cp-btn">Browse</button>
-                  <button id="split-clear-output" type="button" class="cp-btn cp-btn-quiet">Clear</button>
-                </div>
+              <div class="studio-hero-art">
+                <svg class="studio-illustration" viewBox="0 0 320 220" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <defs>
+                    <pattern id="bp-dots-split" width="16" height="16" patternUnits="userSpaceOnUse">
+                      <circle class="bp-dot" cx="1" cy="1" r=".8" />
+                    </pattern>
+                    <linearGradient id="bp-paper-split" x1="0" y1="0" x2="1" y2="1">
+                      <stop class="bp-paper-top" offset="0%" />
+                      <stop class="bp-paper-bottom" offset="100%" />
+                    </linearGradient>
+                  </defs>
+                  <rect x="2" y="2" width="316" height="216" rx="5" fill="url(#bp-dots-split)" />
+                  <g class="bp-grid" stroke-width="1" stroke-dasharray="4 5">
+                    <path d="M18 110H302M160 18v184" />
+                    <path d="M32 32h256v156H32z" />
+                  </g>
+                  <g class="bp-stroke" stroke-width="1.6" stroke-linejoin="round">
+                    <path d="M48 63h60l22 22v81H48z" fill="url(#bp-paper-split)" />
+                    <path d="M108 63v22h22" />
+                    <path class="bp-line-soft" d="M59 104h58M59 115h47M59 126h53" />
+                    <path class="bp-arrow" d="M142 110h23m-4-4 4 4-4 4" />
+                    <path class="bp-part-alt" d="M184 50h49v40h-49z" />
+                    <path class="bp-part-main" d="M200 94h49v40h-49z" />
+                    <path class="bp-part-alt" d="M216 138h49v40h-49z" />
+                    <path class="bp-line-chunk" d="M190 60h23m-23 7h16m-4 37h23m-23 7h16m-6 37h23m-23 7h16" />
+                  </g>
+                  <g class="bp-text" font-size="9" font-family="ui-monospace,Consolas,monospace">
+                    <text x="48" y="187">SOURCE</text>
+                    <text x="184" y="38">PART 01</text>
+                    <text x="255" y="116">02</text>
+                    <text x="273" y="160">03</text>
+                  </g>
+                  <g class="bp-corner" stroke-width="1.2">
+                    <path d="M2 13V2h11M307 2h11v11M2 207v11h11M307 218h11v-11" />
+                  </g>
+                </svg>
+              </div>
+            </section>
+
+            <section class="studio-settings">
+              <div class="studio-config-head">
+                <h2>Split configuration</h2>
+                <span class="studio-secondary studio-small">Output preferences</span>
               </div>
 
-              <div class="field-group">
-                <label for="split-chunk-size">Chunk size</label>
-                <div class="cp-size-row">
-                  <input
-                    id="split-chunk-size"
-                    type="text"
-                    inputmode="numeric"
-                    value="500"
-                    aria-describedby="split-size-note"
-                  />
-                  <span class="cp-unit">MiB</span>
+              <div class="studio-config-grid studio-config-grid-split">
+                <div class="studio-field">
+                  <label for="split-chunk-size">Chunk size</label>
+                  <div class="studio-size-row">
+                    <input
+                      id="split-chunk-size"
+                      class="mono"
+                      type="text"
+                      inputmode="numeric"
+                      value="500"
+                      aria-describedby="split-size-note"
+                    />
+                    <span class="studio-unit">MiB</span>
+                  </div>
+                  <p class="studio-note" id="split-size-note">Whole numbers, 1 MiB or larger.</p>
                 </div>
-                <p class="cp-note" id="split-size-note">Whole numbers, 1 MiB or larger.</p>
+
+                <div class="studio-field">
+                  <label for="split-output-dir">
+                    Output location <span class="studio-optional">Optional</span>
+                  </label>
+                  <div class="studio-path-row studio-path-row-with-clear">
+                    <div class="studio-input-wrap">
+                      <span class="studio-input-icon" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M3 6h7l2 3h9v11H3z" />
+                        </svg>
+                      </span>
+                      <input
+                        id="split-output-dir"
+                        class="cp-path studio-input-with-icon"
+                        type="text"
+                        placeholder="Same folder as source"
+                        spellcheck="false"
+                      />
+                    </div>
+                    <button id="split-pick-output" type="button" class="studio-btn">Browse</button>
+                    <button id="split-clear-output" type="button" class="studio-plain">Clear</button>
+                  </div>
+                  <p class="studio-note">Creates &lt;name&gt;.chunks in the chosen folder.</p>
+                </div>
               </div>
-            </div>
-            <div class="cp-actions">
-              <button id="split-submit" type="button" class="cp-btn cp-primary">Split file</button>
+            </section>
+
+            <div class="studio-actions">
+              <span class="studio-safety-note studio-secondary studio-small">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3 4 6v6c0 4 8 9 8 9s8-5 8-9V6zM8 12l3 3 5-6" />
+                </svg>
+                <span>Original file preserved</span>
+              </span>
+              <button id="split-submit" type="button" class="studio-btn studio-primary">
+                <span>Split file</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 12h15m-5-5 5 5-5 5" />
+                </svg>
+              </button>
             </div>
           </section>
 
           <section
             id="panel-verify"
-            class="cp-pane cp-form tab-panel"
+            class="studio-panel tab-panel"
             role="tabpanel"
             aria-labelledby="tab-verify"
             data-panel="verify"
@@ -151,31 +257,107 @@
             inert
           >
             <h1>Verify a bundle</h1>
-            <p class="cp-intro">Check that the bundle&#8217;s chunks are intact.</p>
-            <div class="cp-fields">
-              <div class="field-group">
-                <label for="verify-bundle-path">Bundle folder</label>
-                <div class="cp-path-row">
+            <p class="studio-intro">Check that the bundle&#8217;s chunks match their BLAKE3 hashes.</p>
+
+            <section id="verify-source-card" class="studio-card studio-hero cp-pane" aria-label="Bundle folder">
+              <div class="studio-hero-copy">
+                <div class="studio-source-label">
+                  <span class="studio-source-dot" aria-hidden="true"></span>
+                  <span>Bundle folder</span>
+                </div>
+                <div id="verify-bundle-title" class="studio-hero-title">Choose a bundle folder.</div>
+                <p id="verify-bundle-meta" class="studio-hero-desc">
+                  Select the folder containing manifest.json and part chunk files.
+                </p>
+
+                <div class="studio-path-box">
+                  <label for="verify-bundle-path" class="sr-only">Bundle folder path</label>
                   <input
                     id="verify-bundle-path"
-                    class="cp-path"
+                    class="cp-path studio-mono-input"
                     type="text"
                     placeholder="Choose a .chunks bundle folder..."
                     spellcheck="false"
                   />
-                  <button id="verify-pick-bundle" type="button" class="cp-btn">Browse</button>
                 </div>
-                <p class="cp-note">Select the folder that contains the manifest and chunk files.</p>
+
+                <div class="studio-hero-controls">
+                  <button id="verify-pick-bundle" type="button" class="studio-btn">
+                    <span id="verify-pick-bundle-label">Browse folder</span>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M4 12h15m-5-5 5 5-5 5" />
+                    </svg>
+                  </button>
+                  <button id="verify-clear-bundle" type="button" class="studio-plain" hidden>Remove</button>
+                </div>
+                <p class="studio-hero-hint">Native folder picker · exact paths preserved</p>
               </div>
-            </div>
-            <div class="cp-actions">
-              <button id="verify-submit" type="button" class="cp-btn cp-primary">Verify bundle</button>
+
+              <div class="studio-hero-art">
+                <svg class="studio-illustration" viewBox="0 0 320 220" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <defs>
+                    <pattern id="bp-dots-verify" width="16" height="16" patternUnits="userSpaceOnUse">
+                      <circle class="bp-dot" cx="1" cy="1" r=".8" />
+                    </pattern>
+                    <linearGradient id="bp-paper-verify" x1="0" y1="0" x2="1" y2="1">
+                      <stop class="bp-paper-top" offset="0%" />
+                      <stop class="bp-paper-bottom" offset="100%" />
+                    </linearGradient>
+                  </defs>
+                  <rect x="2" y="2" width="316" height="216" rx="5" fill="url(#bp-dots-verify)" />
+                  <g class="bp-grid" stroke-width="1" stroke-dasharray="4 5">
+                    <path d="M18 110H302M160 18v184" />
+                    <path d="M32 32h256v156H32z" />
+                  </g>
+                  <g class="bp-stroke" stroke-width="1.6" stroke-linejoin="round">
+                    <path class="bp-part-alt" d="M48 50h49v40H48z" />
+                    <path class="bp-part-main" d="M64 94h49v40H64z" />
+                    <path class="bp-part-alt" d="M80 138h49v40H80z" />
+                    <path class="bp-line-chunk" d="M54 60h23m-23 7h16m-4 37h23m-23 7h16m-6 37h23m-23 7h16" />
+                    <path class="bp-arrow" d="M144 110h23m-4-4 4 4-4 4" />
+                    <path d="M228 60 184 76v35c0 28 19 46 44 55 25-9 44-27 44-55V76z" fill="url(#bp-paper-verify)" />
+                    <path class="bp-accent-stroke" d="m211 112 12 12 24-26" />
+                  </g>
+                  <g class="bp-text" font-size="9" font-family="ui-monospace,Consolas,monospace">
+                    <text x="48" y="38">CHUNKS</text>
+                    <text x="195" y="187">BLAKE3</text>
+                  </g>
+                  <g class="bp-corner" stroke-width="1.2">
+                    <path d="M2 13V2h11M307 2h11v11M2 207v11h11M307 218h11v-11" />
+                  </g>
+                </svg>
+              </div>
+            </section>
+
+            <section class="studio-settings">
+              <div class="studio-config-head">
+                <h2>Verification scope</h2>
+                <span class="studio-secondary studio-small">Integrity rules</span>
+              </div>
+              <p class="studio-note studio-verify-note">
+                Validates manifest.json, verifies chunk byte sizes and per-chunk BLAKE3 digests, and confirms the master hash without modifying bundle files.
+              </p>
+            </section>
+
+            <div class="studio-actions">
+              <span class="studio-safety-note studio-secondary studio-small">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3 4 6v6c0 4 8 9 8 9s8-5 8-9V6zM8 12l3 3 5-6" />
+                </svg>
+                <span>Read-only check</span>
+              </span>
+              <button id="verify-submit" type="button" class="studio-btn studio-primary">
+                <span>Verify bundle</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 12h15m-5-5 5 5-5 5" />
+                </svg>
+              </button>
             </div>
           </section>
 
           <section
             id="panel-merge"
-            class="cp-pane cp-form tab-panel"
+            class="studio-panel tab-panel"
             role="tabpanel"
             aria-labelledby="tab-merge"
             data-panel="merge"
@@ -183,63 +365,160 @@
             inert
           >
             <h1>Merge a bundle</h1>
-            <p class="cp-intro">Restore the original file from its chunks.</p>
-            <div class="cp-fields">
-              <div class="field-group">
-                <label for="merge-bundle-path">Bundle folder</label>
-                <div class="cp-path-row">
+            <p class="studio-intro">Reassemble chunks back into the original file with full verification.</p>
+
+            <section id="merge-source-card" class="studio-card studio-hero cp-pane" aria-label="Bundle folder">
+              <div class="studio-hero-copy">
+                <div class="studio-source-label">
+                  <span class="studio-source-dot" aria-hidden="true"></span>
+                  <span>Bundle folder</span>
+                </div>
+                <div id="merge-bundle-title" class="studio-hero-title">Choose a bundle folder.</div>
+                <p id="merge-bundle-meta" class="studio-hero-desc">
+                  Select a .chunks bundle folder to restore its original file.
+                </p>
+
+                <div class="studio-path-box">
+                  <label for="merge-bundle-path" class="sr-only">Bundle folder path</label>
                   <input
                     id="merge-bundle-path"
-                    class="cp-path"
+                    class="cp-path studio-mono-input"
                     type="text"
                     placeholder="Choose a .chunks bundle folder..."
                     spellcheck="false"
                   />
-                  <button id="merge-pick-bundle" type="button" class="cp-btn">Browse</button>
                 </div>
+
+                <div class="studio-hero-controls">
+                  <button id="merge-pick-bundle" type="button" class="studio-btn">
+                    <span id="merge-pick-bundle-label">Browse folder</span>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M4 12h15m-5-5 5 5-5 5" />
+                    </svg>
+                  </button>
+                  <button id="merge-clear-bundle" type="button" class="studio-plain" hidden>Remove</button>
+                </div>
+                <p class="studio-hero-hint">Native folder picker · atomic write via .tmp</p>
               </div>
 
-              <div class="field-group">
-                <label for="merge-output-path">
-                  Destination file <span class="cp-optional">Optional</span>
-                </label>
-                <div class="cp-path-row cp-path-row-with-clear">
-                  <input
-                    id="merge-output-path"
-                    class="cp-path"
-                    type="text"
-                    placeholder="Original filename beside bundle"
-                    spellcheck="false"
-                  />
-                  <button id="merge-pick-output" type="button" class="cp-btn">Save as&#8230;</button>
-                  <button id="merge-clear-output" type="button" class="cp-btn cp-btn-quiet">Clear</button>
+              <div class="studio-hero-art">
+                <svg class="studio-illustration" viewBox="0 0 320 220" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <defs>
+                    <pattern id="bp-dots-merge" width="16" height="16" patternUnits="userSpaceOnUse">
+                      <circle class="bp-dot" cx="1" cy="1" r=".8" />
+                    </pattern>
+                    <linearGradient id="bp-paper-merge" x1="0" y1="0" x2="1" y2="1">
+                      <stop class="bp-paper-top" offset="0%" />
+                      <stop class="bp-paper-bottom" offset="100%" />
+                    </linearGradient>
+                  </defs>
+                  <rect x="2" y="2" width="316" height="216" rx="5" fill="url(#bp-dots-merge)" />
+                  <g class="bp-grid" stroke-width="1" stroke-dasharray="4 5">
+                    <path d="M18 110H302M160 18v184" />
+                    <path d="M32 32h256v156H32z" />
+                  </g>
+                  <g class="bp-stroke" stroke-width="1.6" stroke-linejoin="round">
+                    <path class="bp-part-alt" d="M48 50h49v40H48z" />
+                    <path class="bp-part-main" d="M64 94h49v40H64z" />
+                    <path class="bp-part-alt" d="M80 138h49v40H80z" />
+                    <path class="bp-line-chunk" d="M54 60h23m-23 7h16m-4 37h23m-23 7h16m-6 37h23m-23 7h16" />
+                    <path class="bp-arrow" d="M144 110h23m-4-4 4 4-4 4" />
+                    <path d="M190 63h60l22 22v81h-82z" fill="url(#bp-paper-merge)" />
+                    <path d="M250 63v22h22" />
+                    <path class="bp-line-soft" d="M201 104h58M201 115h47M201 126h53" />
+                  </g>
+                  <g class="bp-text" font-size="9" font-family="ui-monospace,Consolas,monospace">
+                    <text x="48" y="38">PARTS</text>
+                    <text x="190" y="187">RESTORED</text>
+                  </g>
+                  <g class="bp-corner" stroke-width="1.2">
+                    <path d="M2 13V2h11M307 2h11v11M2 207v11h11M307 218h11v-11" />
+                  </g>
+                </svg>
+              </div>
+            </section>
+
+            <section class="studio-settings">
+              <div class="studio-config-head">
+                <h2>Restore configuration</h2>
+                <span class="studio-secondary studio-small">Output preferences</span>
+              </div>
+
+              <div class="studio-config-grid studio-config-grid-merge">
+                <div class="studio-field">
+                  <label for="merge-output-path">
+                    Destination file <span class="studio-optional">Optional</span>
+                  </label>
+                  <div class="studio-path-row studio-path-row-with-clear">
+                    <div class="studio-input-wrap">
+                      <span class="studio-input-icon" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M3 6h7l2 3h9v11H3z" />
+                        </svg>
+                      </span>
+                      <input
+                        id="merge-output-path"
+                        class="cp-path studio-input-with-icon"
+                        type="text"
+                        placeholder="Original filename beside bundle"
+                        spellcheck="false"
+                      />
+                    </div>
+                    <button id="merge-pick-output" type="button" class="studio-btn">Save as&#8230;</button>
+                    <button id="merge-clear-output" type="button" class="studio-plain">Clear</button>
+                  </div>
+                  <p class="studio-note">Leave empty to restore to the original filename beside the bundle.</p>
                 </div>
               </div>
-            </div>
-            <div class="cp-actions">
-              <button id="merge-submit" type="button" class="cp-btn cp-primary">Merge file</button>
+            </section>
+
+            <div class="studio-actions">
+              <span class="studio-safety-note studio-secondary studio-small">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3 4 6v6c0 4 8 9 8 9s8-5 8-9V6zM8 12l3 3 5-6" />
+                </svg>
+                <span>Prompts before overwriting existing files</span>
+              </span>
+              <button id="merge-submit" type="button" class="studio-btn studio-primary">
+                <span>Merge file</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 12h15m-5-5 5 5-5 5" />
+                </svg>
+              </button>
             </div>
           </section>
         </div>
 
         <aside
           id="status-panel"
-          class="cp-pane cp-status status-panel"
+          class="studio-card studio-status status-panel cp-pane"
           aria-labelledby="status-heading"
           data-state="idle"
         >
-          <div class="cp-status-head">
+          <div class="studio-status-head">
             <h2 id="status-heading">Operation status</h2>
             <span id="status-badge" class="badge badge-idle">Idle</span>
           </div>
 
-          <div>
-            <div class="cp-progress-label">
-              <span id="status-phase-label" class="cp-phase">Progress</span>
-              <span id="status-percent" class="cp-percent">0%</span>
+          <div class="studio-blocks" id="status-blocks" aria-hidden="true">
+            <span class="studio-block"></span>
+            <span class="studio-block"></span>
+            <span class="studio-block"></span>
+            <span class="studio-block"></span>
+            <span class="studio-block"></span>
+            <span class="studio-block"></span>
+            <span class="studio-block"></span>
+            <span class="studio-block"></span>
+            <span class="studio-block"></span>
+          </div>
+
+          <div class="studio-progress-group">
+            <div class="studio-progress-label">
+              <span id="status-phase-label" class="studio-secondary studio-small">Progress</span>
+              <b id="status-percent" class="mono studio-percent">0%</b>
             </div>
-            <div class="cp-track" aria-hidden="true">
-              <div id="status-progress-fill" class="cp-fill"></div>
+            <div class="studio-track" aria-hidden="true">
+              <div id="status-progress-fill" class="studio-fill"></div>
             </div>
             <progress
               id="status-progress"
@@ -252,26 +531,29 @@
             </progress>
           </div>
 
-          <dl class="cp-metrics">
-            <div>
+          <dl class="studio-metrics">
+            <div class="studio-metric-row">
               <dt>Chunks</dt>
-              <dd id="status-chunks">0 / 0 chunks</dd>
+              <dd id="status-chunks" class="mono">0 / 0 chunks</dd>
             </div>
-            <div>
+            <div class="studio-metric-row">
               <dt>Bytes processed</dt>
-              <dd id="status-bytes">0 bytes</dd>
+              <dd id="status-bytes" class="mono">0 bytes</dd>
             </div>
           </dl>
 
-          <div class="cp-result" role="status" aria-atomic="true">
-            <strong id="status-result-title" class="cp-result-title">Ready</strong>
+          <div id="status-result" class="studio-result" role="status" aria-atomic="true">
+            <strong id="status-result-title" class="studio-result-title">Ready</strong>
             <p id="status-message" class="status-message">Select an operation to begin.</p>
             <p id="status-reuse" class="status-reuse" hidden></p>
           </div>
 
-          <button id="cancel-button" type="button" class="cp-btn cp-cancel" disabled>
-            Cancel operation
-          </button>
+          <div id="status-actions" class="studio-status-actions">
+            <span class="studio-secondary studio-small">BLAKE3 verified local operation</span>
+            <button id="cancel-button" type="button" class="studio-plain studio-cancel" disabled>
+              Cancel operation
+            </button>
+          </div>
         </aside>
       </main>
     </div>
