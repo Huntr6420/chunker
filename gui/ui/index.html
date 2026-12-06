@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-appearance="system" data-resolved-appearance="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -8,103 +8,271 @@
     <script src="app.js" defer></script>
   </head>
   <body>
-    <div class="app-shell">
-      <header class="app-header">
-        <h1>Chunker</h1>
-        <p class="subtitle">Split, verify, and merge large file bundles with BLAKE3 integrity checks.</p>
+    <div id="chunker-app" class="app-shell">
+      <header class="cp-brandbar">
+        <div class="cp-topline">
+          <div class="cp-brand">
+            <img class="cp-mark" src="icon.svg" width="32" height="32" alt="" aria-hidden="true" />
+            <span>chunker</span>
+          </div>
+          <div class="cp-appearance">
+            <label for="appearance-select">Appearance</label>
+            <select id="appearance-select" class="cp-select">
+              <option value="system" selected>System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </div>
+        </div>
+
+        <nav class="cp-tabs" role="tablist" aria-label="File operations">
+          <button
+            id="tab-split"
+            class="cp-tab tab-button is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-split"
+            data-tab="split"
+          >
+            <svg class="cp-tab-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="6" cy="6" r="3" />
+              <path d="M8.12 8.12 12 12" />
+              <path d="M20 4 8.12 15.88" />
+              <circle cx="6" cy="18" r="3" />
+              <path d="M14.8 14.8 20 20" />
+            </svg>
+            <span>Split</span>
+          </button>
+          <button
+            id="tab-verify"
+            class="cp-tab tab-button"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-verify"
+            data-tab="verify"
+          >
+            <svg class="cp-tab-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+            <span>Verify</span>
+          </button>
+          <button
+            id="tab-merge"
+            class="cp-tab tab-button"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-merge"
+            data-tab="merge"
+          >
+            <svg class="cp-tab-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m8 6 4-4 4 4" />
+              <path d="M12 2v10.3a4 4 0 0 1-1.172 2.872L4 22" />
+              <path d="m20 22-5-5" />
+            </svg>
+            <span>Merge</span>
+          </button>
+        </nav>
       </header>
 
-      <nav class="tab-bar" role="tablist" aria-label="Operations">
-        <button id="tab-split" class="tab-button is-active" type="button" role="tab" aria-selected="true" aria-controls="panel-split" data-tab="split">Split</button>
-        <button id="tab-verify" class="tab-button" type="button" role="tab" aria-selected="false" aria-controls="panel-verify" data-tab="verify">Verify</button>
-        <button id="tab-merge" class="tab-button" type="button" role="tab" aria-selected="false" aria-controls="panel-merge" data-tab="merge">Merge</button>
-      </nav>
+      <main class="cp-grid">
+        <div class="cp-form-stack">
+          <section
+            id="panel-split"
+            class="cp-pane cp-form tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-split"
+            data-panel="split"
+          >
+            <h1>Split a file</h1>
+            <p class="cp-intro">Turn a large file into a bundle of smaller chunks.</p>
+            <div class="cp-fields">
+              <div class="field-group">
+                <label for="split-input-path">Input file</label>
+                <div class="cp-path-row">
+                  <input
+                    id="split-input-path"
+                    class="cp-path"
+                    type="text"
+                    placeholder="Choose a file to split..."
+                    spellcheck="false"
+                  />
+                  <button id="split-pick-input" type="button" class="cp-btn">Browse</button>
+                </div>
+              </div>
 
-      <main class="workspace">
-        <section id="panel-split" class="tab-panel" role="tabpanel" aria-labelledby="tab-split" data-panel="split">
-          <div class="field-group">
-            <label for="split-input-path">Input file</label>
-            <div class="path-row">
-              <input id="split-input-path" type="text" placeholder="Choose a file to split..." />
-              <button id="split-pick-input" type="button" class="secondary">Browse File...</button>
+              <div class="field-group">
+                <label for="split-output-dir">
+                  Output folder <span class="cp-optional">Optional</span>
+                </label>
+                <div class="cp-path-row cp-path-row-with-clear">
+                  <input
+                    id="split-output-dir"
+                    class="cp-path"
+                    type="text"
+                    placeholder="Same folder as input"
+                    spellcheck="false"
+                  />
+                  <button id="split-pick-output" type="button" class="cp-btn">Browse</button>
+                  <button id="split-clear-output" type="button" class="cp-btn cp-btn-quiet">Clear</button>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="split-chunk-size">Chunk size</label>
+                <div class="cp-size-row">
+                  <input
+                    id="split-chunk-size"
+                    type="text"
+                    inputmode="numeric"
+                    value="500"
+                    aria-describedby="split-size-note"
+                  />
+                  <span class="cp-unit">MiB</span>
+                </div>
+                <p class="cp-note" id="split-size-note">Whole numbers, 1 MiB or larger.</p>
+              </div>
             </div>
-          </div>
-
-          <div class="field-group">
-            <label for="split-output-dir">Output folder (optional; defaults beside input file)</label>
-            <div class="path-row">
-              <input id="split-output-dir" type="text" placeholder="Same folder as input file" />
-              <button id="split-pick-output" type="button" class="secondary">Browse Folder...</button>
-              <button id="split-clear-output" type="button" class="secondary ghost">Clear</button>
+            <div class="cp-actions">
+              <button id="split-submit" type="button" class="cp-btn cp-primary">Split file</button>
             </div>
-          </div>
+          </section>
 
-          <div class="field-group">
-            <label for="split-chunk-size">Chunk size (MiB, whole integer &ge; 1)</label>
-            <input id="split-chunk-size" type="text" inputmode="numeric" value="500" />
-          </div>
-
-          <div class="action-row">
-            <button id="split-submit" type="button" class="primary">Split File</button>
-          </div>
-        </section>
-
-        <section id="panel-verify" class="tab-panel" role="tabpanel" aria-labelledby="tab-verify" data-panel="verify" hidden>
-          <div class="field-group">
-            <label for="verify-bundle-path">Bundle folder</label>
-            <div class="path-row">
-              <input id="verify-bundle-path" type="text" placeholder="Choose a .chunks bundle folder..." />
-              <button id="verify-pick-bundle" type="button" class="secondary">Browse Folder...</button>
+          <section
+            id="panel-verify"
+            class="cp-pane cp-form tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-verify"
+            data-panel="verify"
+            hidden
+            inert
+          >
+            <h1>Verify a bundle</h1>
+            <p class="cp-intro">Check that the bundle&#8217;s chunks are intact.</p>
+            <div class="cp-fields">
+              <div class="field-group">
+                <label for="verify-bundle-path">Bundle folder</label>
+                <div class="cp-path-row">
+                  <input
+                    id="verify-bundle-path"
+                    class="cp-path"
+                    type="text"
+                    placeholder="Choose a .chunks bundle folder..."
+                    spellcheck="false"
+                  />
+                  <button id="verify-pick-bundle" type="button" class="cp-btn">Browse</button>
+                </div>
+                <p class="cp-note">Select the folder that contains the manifest and chunk files.</p>
+              </div>
             </div>
-          </div>
-
-          <div class="action-row">
-            <button id="verify-submit" type="button" class="primary">Verify Bundle</button>
-          </div>
-        </section>
-
-        <section id="panel-merge" class="tab-panel" role="tabpanel" aria-labelledby="tab-merge" data-panel="merge" hidden>
-          <div class="field-group">
-            <label for="merge-bundle-path">Bundle folder</label>
-            <div class="path-row">
-              <input id="merge-bundle-path" type="text" placeholder="Choose a .chunks bundle folder..." />
-              <button id="merge-pick-bundle" type="button" class="secondary">Browse Folder...</button>
+            <div class="cp-actions">
+              <button id="verify-submit" type="button" class="cp-btn cp-primary">Verify bundle</button>
             </div>
-          </div>
+          </section>
 
-          <div class="field-group">
-            <label for="merge-output-path">Destination path (optional; defaults beside bundle folder)</label>
-            <div class="path-row">
-              <input id="merge-output-path" type="text" placeholder="Original filename beside bundle folder" />
-              <button id="merge-pick-output" type="button" class="secondary">Save As...</button>
-              <button id="merge-clear-output" type="button" class="secondary ghost">Clear</button>
+          <section
+            id="panel-merge"
+            class="cp-pane cp-form tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-merge"
+            data-panel="merge"
+            hidden
+            inert
+          >
+            <h1>Merge a bundle</h1>
+            <p class="cp-intro">Restore the original file from its chunks.</p>
+            <div class="cp-fields">
+              <div class="field-group">
+                <label for="merge-bundle-path">Bundle folder</label>
+                <div class="cp-path-row">
+                  <input
+                    id="merge-bundle-path"
+                    class="cp-path"
+                    type="text"
+                    placeholder="Choose a .chunks bundle folder..."
+                    spellcheck="false"
+                  />
+                  <button id="merge-pick-bundle" type="button" class="cp-btn">Browse</button>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="merge-output-path">
+                  Destination file <span class="cp-optional">Optional</span>
+                </label>
+                <div class="cp-path-row cp-path-row-with-clear">
+                  <input
+                    id="merge-output-path"
+                    class="cp-path"
+                    type="text"
+                    placeholder="Original filename beside bundle"
+                    spellcheck="false"
+                  />
+                  <button id="merge-pick-output" type="button" class="cp-btn">Save as&#8230;</button>
+                  <button id="merge-clear-output" type="button" class="cp-btn cp-btn-quiet">Clear</button>
+                </div>
+              </div>
             </div>
-          </div>
-
-          <div class="action-row">
-            <button id="merge-submit" type="button" class="primary">Merge File</button>
-          </div>
-        </section>
-
-        <section class="status-panel" aria-live="polite" aria-label="Operation Status">
-          <div class="status-header">
-            <h2>Operation Status</h2>
-            <div class="status-controls">
-              <span id="status-badge" class="badge badge-idle">Idle</span>
-              <button id="cancel-button" type="button" class="danger" disabled>Cancel</button>
+            <div class="cp-actions">
+              <button id="merge-submit" type="button" class="cp-btn cp-primary">Merge file</button>
             </div>
+          </section>
+        </div>
+
+        <aside
+          id="status-panel"
+          class="cp-pane cp-status status-panel"
+          aria-labelledby="status-heading"
+          data-state="idle"
+        >
+          <div class="cp-status-head">
+            <h2 id="status-heading">Operation status</h2>
+            <span id="status-badge" class="badge badge-idle">Idle</span>
           </div>
 
-          <div class="metrics-row">
-            <span id="status-chunks">0 / 0 chunks</span>
-            <span id="status-bytes">0 bytes</span>
+          <div>
+            <div class="cp-progress-label">
+              <span id="status-phase-label" class="cp-phase">Progress</span>
+              <span id="status-percent" class="cp-percent">0%</span>
+            </div>
+            <div class="cp-track" aria-hidden="true">
+              <div id="status-progress-fill" class="cp-fill"></div>
+            </div>
+            <progress
+              id="status-progress"
+              class="sr-only-progress"
+              aria-label="Operation progress"
+              max="100"
+              value="0"
+            >
+              0%
+            </progress>
           </div>
 
-          <progress id="status-progress" max="100" value="0"></progress>
+          <dl class="cp-metrics">
+            <div>
+              <dt>Chunks</dt>
+              <dd id="status-chunks">0 / 0 chunks</dd>
+            </div>
+            <div>
+              <dt>Bytes processed</dt>
+              <dd id="status-bytes">0 bytes</dd>
+            </div>
+          </dl>
 
-          <p id="status-message" class="status-message">Select an operation to begin.</p>
-          <p id="status-reuse" class="status-reuse" hidden></p>
-        </section>
+          <div class="cp-result" role="status" aria-atomic="true">
+            <strong id="status-result-title" class="cp-result-title">Ready</strong>
+            <p id="status-message" class="status-message">Select an operation to begin.</p>
+            <p id="status-reuse" class="status-reuse" hidden></p>
+          </div>
+
+          <button id="cancel-button" type="button" class="cp-btn cp-cancel" disabled>
+            Cancel operation
+          </button>
+        </aside>
       </main>
     </div>
   </body>

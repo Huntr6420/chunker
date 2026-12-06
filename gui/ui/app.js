@@ -108,6 +108,13 @@
     };
   }
 
+  const APPEARANCE_STORAGE_KEY = 'chunker.appearance';
+  const VALID_APPEARANCES = new Set(['system', 'light', 'dark']);
+
+  function normalizeAppearance(raw) {
+    return VALID_APPEARANCES.has(raw) ? raw : 'system';
+  }
+
   function deriveStatusView(state) {
     const metrics = formatMetricsFromProgress(state.progress);
 
@@ -116,6 +123,9 @@
         return {
           badge: 'Cancelling on Close',
           badgeClass: 'badge-cancelling',
+          stateKey: 'finalizing',
+          phaseLabel: 'Stopping',
+          resultTitle: 'Cancelling on close',
           chunkText: metrics.chunkText,
           bytesText: metrics.bytesText,
           percent: metrics.percent,
@@ -128,6 +138,9 @@
       return {
         badge: 'Closing',
         badgeClass: 'badge-cancelling',
+        stateKey: 'cancelled',
+        phaseLabel: 'Stopped',
+        resultTitle: 'Closing',
         chunkText: metrics.chunkText,
         bytesText: metrics.bytesText,
         percent: metrics.percent,
@@ -143,6 +156,9 @@
         return {
           badge: 'Idle',
           badgeClass: 'badge-idle',
+          stateKey: 'idle',
+          phaseLabel: 'Progress',
+          resultTitle: 'Ready',
           chunkText: '0 / 0 chunks',
           bytesText: '0 bytes',
           percent: 0,
@@ -155,6 +171,11 @@
         return {
           badge: metrics.isFinalizing ? 'Finalizing' : state.operation || 'Running',
           badgeClass: metrics.isFinalizing ? 'badge-finalizing' : 'badge-running',
+          stateKey: metrics.isFinalizing ? 'finalizing' : 'running',
+          phaseLabel: metrics.isFinalizing ? 'Finalizing' : state.operation || 'Running',
+          resultTitle: metrics.isFinalizing
+            ? 'Finishing operation'
+            : `${state.operation || 'Operation'} running`,
           chunkText: metrics.chunkText,
           bytesText: metrics.bytesText,
           percent: metrics.percent,
@@ -169,6 +190,9 @@
         return {
           badge: 'Completed',
           badgeClass: 'badge-success',
+          stateKey: 'success',
+          phaseLabel: 'Progress',
+          resultTitle: 'Complete',
           chunkText: metrics.chunkText,
           bytesText: metrics.bytesText,
           percent: metrics.percent,
@@ -184,6 +208,9 @@
         return {
           badge: 'Cancelled',
           badgeClass: 'badge-error',
+          stateKey: 'cancelled',
+          phaseLabel: 'Stopped',
+          resultTitle: 'Operation cancelled',
           chunkText: metrics.chunkText,
           bytesText: metrics.bytesText,
           percent: metrics.percent,
@@ -197,6 +224,9 @@
         return {
           badge: 'Error',
           badgeClass: 'badge-error',
+          stateKey: 'error',
+          phaseLabel: 'Progress',
+          resultTitle: 'Operation failed',
           chunkText: metrics.chunkText,
           bytesText: metrics.bytesText,
           percent: metrics.percent,
@@ -315,6 +345,8 @@
     const { listen } = tauri.event;
 
     const el = {
+      appearanceSelect: doc.getElementById('appearance-select'),
+      panes: Array.from(doc.querySelectorAll('.cp-pane')),
       tabs: Array.from(doc.querySelectorAll('.tab-button')),
       panels: Array.from(doc.querySelectorAll('.tab-panel')),
       splitInput: doc.getElementById('split-input-path'),
@@ -333,11 +365,16 @@
       mergePickOutput: doc.getElementById('merge-pick-output'),
       mergeClearOutput: doc.getElementById('merge-clear-output'),
       mergeSubmit: doc.getElementById('merge-submit'),
+      statusPanel: doc.getElementById('status-panel'),
       statusBadge: doc.getElementById('status-badge'),
       cancelButton: doc.getElementById('cancel-button'),
       statusChunks: doc.getElementById('status-chunks'),
       statusBytes: doc.getElementById('status-bytes'),
       statusProgress: doc.getElementById('status-progress'),
+      statusProgressFill: doc.getElementById('status-progress-fill'),
+      statusPercent: doc.getElementById('status-percent'),
+      statusPhaseLabel: doc.getElementById('status-phase-label'),
+      statusResultTitle: doc.getElementById('status-result-title'),
       statusMessage: doc.getElementById('status-message'),
       statusReuse: doc.getElementById('status-reuse'),
     };
@@ -371,23 +408,138 @@
       reusedChunks: 0,
     };
     let operationGeneration = 0;
+    let activeTabId =
+      (el.tabs.find((tab) => tab.getAttribute('aria-selected') === 'true') || el.tabs[0])?.dataset
+        ?.tab || 'split';
+    let panelAnimation = null;
+
+    const themeRoot = doc.documentElement || null;
+    const matchMedia = win && typeof win.matchMedia === 'function' ? win.matchMedia.bind(win) : null;
+    const darkMql = matchMedia ? matchMedia('(prefers-color-scheme: dark)') : null;
+    const reducedMotionMql = matchMedia ? matchMedia('(prefers-reduced-motion: reduce)') : null;
+    const pointerHoverMql = matchMedia
+      ? matchMedia('(hover: hover) and (prefers-reduced-motion: no-preference)')
+      : null;
+
+    function readStoredAppearance() {
+      try {
+        if (!win || !win.localStorage || typeof win.localStorage.getItem !== 'function') {
+          return 'system';
+        }
+        return normalizeAppearance(win.localStorage.getItem(APPEARANCE_STORAGE_KEY));
+      } catch (_ignored) {
+        return 'system';
+      }
+    }
+
+    function writeStoredAppearance(value) {
+      try {
+        if (win && win.localStorage && typeof win.localStorage.setItem === 'function') {
+          win.localStorage.setItem(APPEARANCE_STORAGE_KEY, value);
+        }
+      } catch (_ignored) {
+        // Keep selected theme active for this session even if storage writes fail.
+      }
+    }
+
+    let currentAppearance = readStoredAppearance();
+
+    function applyAppearance(nextValue, { persist = true } = {}) {
+      currentAppearance = normalizeAppearance(nextValue);
+      const osDark = Boolean(darkMql && darkMql.matches);
+      const resolved = currentAppearance === 'system' ? (osDark ? 'dark' : 'light') : currentAppearance;
+
+      if (el.appearanceSelect) {
+        el.appearanceSelect.value = currentAppearance;
+      }
+      if (themeRoot) {
+        if (themeRoot.dataset) {
+          themeRoot.dataset.appearance = currentAppearance;
+          themeRoot.dataset.resolvedAppearance = resolved;
+        }
+        if (themeRoot.style) {
+          themeRoot.style.colorScheme = currentAppearance === 'system' ? 'light dark' : currentAppearance;
+        }
+      }
+      if (persist) {
+        writeStoredAppearance(currentAppearance);
+      }
+    }
+
+    function onColorSchemeChange() {
+      if (currentAppearance === 'system') {
+        applyAppearance('system', { persist: false });
+      }
+    }
+
+    function addMediaChangeListener(mql, handler) {
+      if (!mql) {
+        return;
+      }
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', handler);
+      } else if (typeof mql.addListener === 'function') {
+        mql.addListener(handler);
+      }
+    }
+
+    function removeMediaChangeListener(mql, handler) {
+      if (!mql) {
+        return;
+      }
+      if (typeof mql.removeEventListener === 'function') {
+        mql.removeEventListener('change', handler);
+      } else if (typeof mql.removeListener === 'function') {
+        mql.removeListener(handler);
+      }
+    }
+
+    function setTextIfChanged(element, nextText) {
+      if (element && element.textContent !== nextText) {
+        element.textContent = nextText;
+      }
+    }
+
+    function setHiddenIfChanged(element, nextHidden) {
+      if (element && element.hidden !== nextHidden) {
+        element.hidden = nextHidden;
+      }
+    }
+
+    addMediaChangeListener(darkMql, onColorSchemeChange);
+
+    if (el.appearanceSelect) {
+      el.appearanceSelect.addEventListener('change', () => {
+        applyAppearance(el.appearanceSelect.value, { persist: true });
+      });
+    }
+    applyAppearance(currentAppearance, { persist: false });
 
     function renderStatus() {
       const view = deriveStatusView(statusState);
       el.statusBadge.textContent = view.badge;
       el.statusBadge.className = `badge ${view.badgeClass}`;
+      if (el.statusPanel && el.statusPanel.dataset) {
+        el.statusPanel.dataset.state = view.stateKey;
+      }
       el.statusChunks.textContent = view.chunkText;
       el.statusBytes.textContent = view.bytesText;
       el.statusProgress.value = view.percent;
-      el.statusMessage.textContent = view.message;
-
-      if (view.reuseText) {
-        el.statusReuse.textContent = view.reuseText;
-        el.statusReuse.hidden = false;
-      } else {
-        el.statusReuse.textContent = '';
-        el.statusReuse.hidden = true;
+      if (el.statusProgressFill && el.statusProgressFill.style) {
+        el.statusProgressFill.style.width = `${view.percent}%`;
       }
+      if (el.statusPercent) {
+        el.statusPercent.textContent = `${view.percent}%`;
+      }
+      if (el.statusPhaseLabel) {
+        el.statusPhaseLabel.textContent = view.phaseLabel;
+      }
+      setTextIfChanged(el.statusResultTitle, view.resultTitle);
+      setTextIfChanged(el.statusMessage, view.message);
+
+      const nextReuseText = view.reuseText || '';
+      setTextIfChanged(el.statusReuse, nextReuseText);
+      setHiddenIfChanged(el.statusReuse, !nextReuseText);
 
       for (const control of formInputs) {
         control.disabled = view.locked;
@@ -396,16 +548,132 @@
     }
 
     function setActiveTab(tabId) {
-      if (statusState.phase === 'running' || statusState.shutdownPending) {
+      if (statusState.phase === 'running' || statusState.shutdownPending || tabId === activeTabId) {
         return;
       }
+      activeTabId = tabId;
       for (const tab of el.tabs) {
         const selected = tab.dataset.tab === tabId;
         tab.classList.toggle('is-active', selected);
         tab.setAttribute('aria-selected', selected ? 'true' : 'false');
       }
+      let activePanel = null;
       for (const panel of el.panels) {
-        panel.hidden = panel.dataset.panel !== tabId;
+        const inactive = panel.dataset.panel !== tabId;
+        panel.hidden = inactive;
+        panel.inert = inactive;
+        if (!inactive) {
+          activePanel = panel;
+        }
+      }
+      if (panelAnimation && typeof panelAnimation.cancel === 'function') {
+        panelAnimation.cancel();
+        panelAnimation = null;
+      }
+      const reduced = Boolean(reducedMotionMql && reducedMotionMql.matches);
+      if (!reduced && activePanel && typeof activePanel.animate === 'function') {
+        panelAnimation = activePanel.animate(
+          [
+            { opacity: 0.78, transform: 'translateY(4px)' },
+            { opacity: 1, transform: 'translateY(0)' },
+          ],
+          { duration: 150, easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)' },
+        );
+      }
+    }
+
+    const activePaneGlows = [];
+    const requestFrame =
+      win && typeof win.requestAnimationFrame === 'function'
+        ? win.requestAnimationFrame.bind(win)
+        : null;
+    const cancelFrame =
+      win && typeof win.cancelAnimationFrame === 'function'
+        ? win.cancelAnimationFrame.bind(win)
+        : () => {};
+
+    function isPointerGlowEnabled() {
+      return Boolean(requestFrame && pointerHoverMql && pointerHoverMql.matches);
+    }
+
+    function resetPaneGlow(pane) {
+      if (!pane || !pane.style || typeof pane.style.setProperty !== 'function') {
+        return;
+      }
+      pane.style.setProperty('--mx', '50%');
+      pane.style.setProperty('--my', '50%');
+      pane.style.setProperty('--dx', '0px');
+      pane.style.setProperty('--dy', '0px');
+    }
+
+    function cancelPaneGlow(entry, { resetStyles = false } = {}) {
+      entry.state.inside = false;
+      entry.state.point = null;
+      if (entry.state.rafId !== null) {
+        cancelFrame(entry.state.rafId);
+        entry.state.rafId = null;
+      }
+      if (resetStyles) {
+        resetPaneGlow(entry.pane);
+      }
+    }
+
+    function onPointerPreferenceChange() {
+      if (!isPointerGlowEnabled()) {
+        for (const entry of activePaneGlows) {
+          cancelPaneGlow(entry, { resetStyles: true });
+        }
+      }
+    }
+
+    if (pointerHoverMql && requestFrame) {
+      addMediaChangeListener(pointerHoverMql, onPointerPreferenceChange);
+      for (const pane of el.panes) {
+        const entry = {
+          pane,
+          state: {
+            rafId: null,
+            inside: false,
+            point: null,
+          },
+        };
+        activePaneGlows.push(entry);
+
+        pane.addEventListener('pointermove', (event) => {
+          if (!isPointerGlowEnabled()) {
+            return;
+          }
+          entry.state.inside = true;
+          entry.state.point = { clientX: event.clientX, clientY: event.clientY };
+          if (entry.state.rafId !== null) {
+            return;
+          }
+          entry.state.rafId = requestFrame(() => {
+            entry.state.rafId = null;
+            if (
+              !isPointerGlowEnabled() ||
+              !entry.state.inside ||
+              !entry.state.point ||
+              typeof pane.getBoundingClientRect !== 'function'
+            ) {
+              return;
+            }
+            const bounds = pane.getBoundingClientRect();
+            if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
+              return;
+            }
+            const x = Math.min(1, Math.max(0, (entry.state.point.clientX - bounds.left) / bounds.width));
+            const y = Math.min(1, Math.max(0, (entry.state.point.clientY - bounds.top) / bounds.height));
+            pane.style.setProperty('--mx', `${x * 100}%`);
+            pane.style.setProperty('--my', `${y * 100}%`);
+            pane.style.setProperty('--dx', `${(0.5 - x) * 8}px`);
+            pane.style.setProperty('--dy', `${(0.5 - y) * 8}px`);
+          });
+        });
+
+        pane.addEventListener('pointerleave', () => {
+          cancelPaneGlow(entry, { resetStyles: true });
+        });
       }
     }
 
@@ -464,9 +732,26 @@
       }
     }
 
-    for (const tab of el.tabs) {
+    el.tabs.forEach((tab, index) => {
       tab.addEventListener('click', () => setActiveTab(tab.dataset.tab));
-    }
+      tab.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') {
+          return;
+        }
+        const delta = event.key === 'ArrowLeft' ? -1 : 1;
+        const next = el.tabs[(index + el.tabs.length + delta) % el.tabs.length];
+        if (!next) {
+          return;
+        }
+        if (typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+        setActiveTab(next.dataset.tab);
+        if (typeof next.focus === 'function') {
+          next.focus();
+        }
+      });
+    });
 
     el.splitPickInput.addEventListener('click', () =>
       handlePicker(
@@ -703,6 +988,15 @@
           unlistenShutdown();
           unlistenShutdown = null;
         }
+        removeMediaChangeListener(darkMql, onColorSchemeChange);
+        removeMediaChangeListener(pointerHoverMql, onPointerPreferenceChange);
+        if (panelAnimation && typeof panelAnimation.cancel === 'function') {
+          panelAnimation.cancel();
+          panelAnimation = null;
+        }
+        for (const entry of activePaneGlows) {
+          cancelPaneGlow(entry, { resetStyles: false });
+        }
       });
     }
 
@@ -712,6 +1006,7 @@
   return {
     TAB_CONFIG,
     parsePositiveSafeIntegerMib,
+    normalizeAppearance,
     executeMergeWithConsent,
     deriveStatusView,
     mountUi,
