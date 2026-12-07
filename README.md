@@ -1,8 +1,62 @@
 # Chunker
 
-Chunker splits a file into smaller pieces and puts them in a bundle folder. You can verify the bundle on its own or merge it back into a file. Both operations check every chunk and the whole file against the BLAKE3 hashes recorded in the manifest.
+Chunker is a desktop app and CLI for splitting large files into fixed-size pieces inside a `.chunks` bundle folder. You can verify a bundle on its own or merge it back into a single file. Both operations check every chunk and the whole file against the BLAKE3 hashes recorded in `manifest.json`.
 
-For example, with `chunker` installed and `archive.iso` in the current folder, these commands create a bundle beside the original and restore it under a second name:
+**[Download Chunker v0.2.0](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0)** · [Try the desktop app](#try-the-desktop-app) · [CLI quick start](#cli-quick-start)
+
+![Windows capture of Chunker desktop app in Light mode after splitting studio-sample.bin into one chunk inside studio-sample.bin.chunks](assets/screenshots/chunker-v0.2.0-split-light.png)
+
+*Windows capture: Light mode after splitting `studio-sample.bin` into one chunk.*
+
+## Downloads
+
+Download desktop installers, `SHA256SUMS`, and per-OS install steps from the [Chunker v0.2.0 release](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0):
+
+| Platform | Desktop installer | Release asset | Download |
+| --- | --- | --- | --- |
+| Windows x64 | NSIS installer | `Chunker_0.2.0_x64-setup.exe` | [Chunker v0.2.0 release](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0) |
+| Ubuntu x86-64 | `.deb` | `Chunker_0.2.0_amd64.deb` | [Chunker v0.2.0 release](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0) |
+| Linux x86-64 | `AppImage` | `Chunker_0.2.0_amd64.AppImage` | [Chunker v0.2.0 release](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0) |
+| macOS Apple Silicon | `.dmg` | `Chunker_0.2.0_aarch64.dmg` | [Chunker v0.2.0 release](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0) |
+
+> [!NOTE]
+> **Signing and verification notice:** `v0.2.0` ships **unsigned** desktop packages. Verify downloads against `SHA256SUMS` and follow the OS install notes on the [v0.2.0 release page](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0). The macOS Apple Silicon `.dmg` is **unnotarized and has not been smoke-tested on a Mac**.
+
+## Try the desktop app
+
+Walk through a full Split → Verify → Merge round trip with a sample file such as `studio-sample.bin` (~3 MiB; `3,145,745 bytes` in the Windows captures shown here):
+
+1. **Split:** Open **Split**, choose `studio-sample.bin`, keep the default chunk size of `500 MiB` (or choose another whole MiB size), and click **Split file**. Chunker creates `studio-sample.bin.chunks` with `manifest.json` and `part-0000.chk` (shown in the Windows Light mode capture at the top of this page).
+2. **Verify:** Switch to **Verify**, select `studio-sample.bin.chunks`, and click **Verify bundle**. Chunker validates `manifest.json`, checks chunk byte sizes and per-chunk BLAKE3 digests, and confirms the whole-file master hash without modifying the bundle.
+
+![Windows capture of Chunker desktop app in Dark mode after verifying studio-sample.bin.chunks](assets/screenshots/chunker-v0.2.0-verify-dark.png)
+
+*Windows capture: Dark mode after verifying `studio-sample.bin.chunks`.*
+
+3. **Merge:** Switch to **Merge**, select `studio-sample.bin.chunks`, choose **Save as…**, name the output `restored.bin`, then click **Merge file**.
+
+Paste this whole block into PowerShell from the folder containing both files and confirm it prints `MATCH`:
+
+```powershell
+& {
+    $original = (Get-FileHash -Algorithm SHA256 -LiteralPath .\studio-sample.bin -ErrorAction Stop).Hash
+    $restored = (Get-FileHash -Algorithm SHA256 -LiteralPath .\restored.bin -ErrorAction Stop).Hash
+
+    if ($original -match '^[0-9A-Fa-f]{64}$' -and
+        $restored -match '^[0-9A-Fa-f]{64}$' -and
+        $original -eq $restored) {
+        'MATCH'
+    } else {
+        'MISMATCH'
+    }
+}
+```
+
+Chunker’s **Verify** step uses the bundle manifest’s BLAKE3 hashes to check each chunk and the reconstructed whole file. The PowerShell command independently compares the SHA-256 hashes of the original and restored files. The recorded sample hash (`2EA15CE7777A49C0208D9825DE4201ADD0BC4695E65721DA41D5EFF0F0471857`) came from merging the same bundle with the CLI and comparing `restored.bin` with `studio-sample.bin`.
+
+## CLI quick start
+
+With `chunker` installed and `archive.iso` in the current folder, these commands create a bundle beside the original and restore it under a second name:
 
 ```powershell
 chunker split archive.iso
@@ -10,15 +64,25 @@ chunker verify archive.iso.chunks
 chunker merge archive.iso.chunks --output restored.iso
 ```
 
-## Build and install
+## Build from source
 
-Run `cargo build --release` from the repository root. Both crates require Rust 1.85 or newer and use edition 2024. The repository selects Rust 1.92.0 in `rust-toolchain.toml`. With Cargo’s default target directory, the executable is `target\release\chunker.exe` on Windows and `target/release/chunker` on Linux and macOS.
+The workspace has three crates: `core/` (`chunker-core`), `cli/` (Cargo package `cli`, which builds the `chunker` executable), and `gui/src-tauri/` (`chunker-gui`). The repository pins Rust `1.100.1` in `rust-toolchain.toml`, while `core/` and `cli/` target a minimum supported Rust version of `1.85` (edition `2024`).
 
-To run `chunker` by name from other folders, use `cargo install --path cli --locked` from the repository root and ensure Cargo’s binary directory is on your `PATH`.
+To build the `chunker` executable from the `cli` package at the repository root:
 
-## Try a round trip
+```powershell
+cargo build --release -p cli --locked
+```
 
-This PowerShell example uses the Windows release build. Start **in the repository root** after building. Save the executable’s path before switching to a new scratch folder:
+With Cargo’s default target directory, the executable is `target\release\chunker.exe` on Windows and `target/release/chunker` on Linux and macOS. To run `chunker` by name from other folders, install it onto your `PATH`:
+
+```powershell
+cargo install --path cli --locked
+```
+
+## Try a CLI round trip
+
+This PowerShell example uses the Windows release build. Start **in the repository root** after running `cargo build --release -p cli --locked`. Save the executable’s path before switching to a new scratch folder:
 
 ```powershell
 $chunker = (Resolve-Path .\target\release\chunker.exe).Path
@@ -74,7 +138,7 @@ Keep these files together. The manifest records the original filename, file size
 
 ### What verification checks
 
-The Rust library in `core/` does the file work for the CLI in `cli/`. Both verify and merge validate the manifest, including its version, filenames, chunk sequence, sizes, and hash format. Chunk filenames are derived from their indexes. Before reading each chunk, Chunker checks its file size. As it reads, it checks for short or surplus data and computes both BLAKE3 hashes in one pass over the chunk data. Each chunk hash and the final whole-file hash must match the manifest. Merge writes to a temporary file and only renames it to the destination after these checks pass.
+The Rust library in `core/` does the file work for both the CLI in `cli/` and the desktop app in `gui/src-tauri/`. Both verify and merge validate the manifest, including its version, filenames, chunk sequence, sizes, and hash format. Chunk filenames are derived from their indexes. Before reading each chunk, Chunker checks its file size. As it reads, it checks for short or surplus data and computes both BLAKE3 hashes in one pass over the chunk data. Each chunk hash and the final whole-file hash must match the manifest. Merge writes to a temporary file and only renames it to the destination after these checks pass.
 
 ### Resuming a split
 
@@ -110,11 +174,12 @@ The first Ctrl+C requests cancellation. When the operation observes it, cleanup 
 
 ## Verification status
 
-Formatting, Clippy, and workspace tests passed on Windows, Ubuntu, and macOS with Rust 1.85.0 in [Task 11 CI](https://github.com/Huntr6420/chunker/actions/runs/46967084853) at commit `fdc96d1`. Cargo reported 278 passes on Windows, 252 on Ubuntu, and 252 on macOS. Those totals include 1, 5, and 2 tests, respectively, that returned early because the runner lacked the required filesystem capability. The reviewed logs are summarized in [the Task 11 evidence](docs/superpowers/EVIDENCE.md#task-11-ci-and-final-review-2026-12-03).
+- **Core and CLI (`v0.1.0` baseline):** Formatting, Clippy, and workspace tests passed on Windows, Ubuntu, and macOS with Rust 1.85.0 in [Task 11 CI](https://github.com/Huntr6420/chunker/actions/runs/46967084853) at commit `fdc96d1`. Cargo reported 278 passes on Windows, 252 on Ubuntu, and 252 on macOS. Those totals include 1, 5, and 2 tests, respectively, that returned early because the runner lacked the required filesystem capability. The reviewed logs are summarized in [the Task 11 evidence](docs/superpowers/EVIDENCE.md#task-11-ci-and-final-review-2026-12-03).
+- **Desktop (`v0.2.0`):** Published desktop installers target Windows x64 (`Chunker_0.2.0_x64-setup.exe`), Ubuntu x86-64 (`Chunker_0.2.0_amd64.deb`), Linux x86-64 (`Chunker_0.2.0_amd64.AppImage`), and macOS Apple Silicon (`Chunker_0.2.0_aarch64.dmg`). All `v0.2.0` packages are unsigned, and the Apple Silicon `.dmg` is unnotarized and has not been smoke-tested on a Mac.
 
 Windows is the primary development platform. The opt-in 10 GiB round trip and performance benchmarks ran on Windows only. Real Ctrl+C delivery and live progress rendering in an interactive terminal remain unverified.
 
-Compression, content-defined chunking, parallel chunk I/O, a GUI, and encryption are outside the scope of v1.
+Compression, content-defined chunking, parallel chunk I/O, and encryption are outside the scope of `v0.2.0`.
 
 ## License
 
