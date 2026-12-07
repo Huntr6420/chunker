@@ -2,7 +2,7 @@
 
 Chunker is a desktop app and CLI for splitting large files into fixed-size pieces inside a `.chunks` bundle folder. You can verify a bundle on its own or merge it back into a single file. Both operations check every chunk and the whole file against the BLAKE3 hashes recorded in `manifest.json`.
 
-**[Download Chunker v0.2.0](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0)** · [Try the desktop app](#try-the-desktop-app) · [CLI quick start](#cli-quick-start)
+**[Download Chunker v0.2.0](https://github.com/Yashdate-1199/chunker/releases/tag/v0.2.0)** · [Try the desktop app](#try-the-desktop-app) · [CLI quick start](#cli-quick-start)
 
 ![Windows capture of Chunker desktop app in Light mode after splitting studio-sample.bin into one chunk inside studio-sample.bin.chunks](assets/screenshots/chunker-v0.2.0-split-light.png)
 
@@ -10,17 +10,17 @@ Chunker is a desktop app and CLI for splitting large files into fixed-size piece
 
 ## Downloads
 
-Download desktop installers, `SHA256SUMS`, and per-OS install steps from the [Chunker v0.2.0 release](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0):
+Download desktop installers, `SHA256SUMS`, and per-OS install steps from the [Chunker v0.2.0 release](https://github.com/Yashdate-1199/chunker/releases/tag/v0.2.0):
 
 | Platform | Desktop installer | Release asset | Download |
 | --- | --- | --- | --- |
-| Windows x64 | NSIS installer | `Chunker_0.2.0_x64-setup.exe` | [Chunker v0.2.0 release](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0) |
-| Ubuntu x86-64 | `.deb` | `Chunker_0.2.0_amd64.deb` | [Chunker v0.2.0 release](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0) |
-| Linux x86-64 | `AppImage` | `Chunker_0.2.0_amd64.AppImage` | [Chunker v0.2.0 release](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0) |
-| macOS Apple Silicon | `.dmg` | `Chunker_0.2.0_aarch64.dmg` | [Chunker v0.2.0 release](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0) |
+| Windows x64 | NSIS installer | `Chunker_0.2.0_x64-setup.exe` | [Chunker v0.2.0 release](https://github.com/Yashdate-1199/chunker/releases/tag/v0.2.0) |
+| Ubuntu x86-64 | `.deb` | `Chunker_0.2.0_amd64.deb` | [Chunker v0.2.0 release](https://github.com/Yashdate-1199/chunker/releases/tag/v0.2.0) |
+| Linux x86-64 | `AppImage` | `Chunker_0.2.0_amd64.AppImage` | [Chunker v0.2.0 release](https://github.com/Yashdate-1199/chunker/releases/tag/v0.2.0) |
+| macOS Apple Silicon | `.dmg` | `Chunker_0.2.0_aarch64.dmg` | [Chunker v0.2.0 release](https://github.com/Yashdate-1199/chunker/releases/tag/v0.2.0) |
 
 > [!NOTE]
-> **Signing and verification notice:** `v0.2.0` ships **unsigned** desktop packages. Verify downloads against `SHA256SUMS` and follow the OS install notes on the [v0.2.0 release page](https://github.com/Huntr6420/chunker/releases/tag/v0.2.0). The macOS Apple Silicon `.dmg` is **unnotarized and has not been smoke-tested on a Mac**.
+> **Signing and verification notice:** `v0.2.0` ships **unsigned** desktop packages. Verify downloads against `SHA256SUMS` and follow the OS install notes on the [v0.2.0 release page](https://github.com/Yashdate-1199/chunker/releases/tag/v0.2.0). The macOS Apple Silicon `.dmg` is **unnotarized and has not been smoke-tested on a Mac**.
 
 ## Try the desktop app
 
@@ -174,7 +174,7 @@ The first Ctrl+C requests cancellation. When the operation observes it, cleanup 
 
 ## Verification status
 
-- **Core and CLI (`v0.1.0` baseline):** Formatting, Clippy, and workspace tests passed on Windows, Ubuntu, and macOS with Rust 1.85.0 in [Task 11 CI](https://github.com/Huntr6420/chunker/actions/runs/46967084853) at commit `fdc96d1`. Cargo reported 278 passes on Windows, 252 on Ubuntu, and 252 on macOS. Those totals include 1, 5, and 2 tests, respectively, that returned early because the runner lacked the required filesystem capability. The reviewed logs are summarized in [the Task 11 evidence](docs/superpowers/EVIDENCE.md#task-11-ci-and-final-review-2026-12-03).
+- **Core and CLI (`v0.1.0` baseline):** Formatting, Clippy, and workspace tests passed on Windows, Ubuntu, and macOS with Rust 1.85.0 in [Task 11 CI](https://github.com/Yashdate-1199/chunker/actions/runs/46967084853) at commit `fdc96d1`. Cargo reported 278 passes on Windows, 252 on Ubuntu, and 252 on macOS. Those totals include 1, 5, and 2 tests, respectively, that returned early because the runner lacked the required filesystem capability. The reviewed logs are summarized in [the Task 11 evidence](docs/superpowers/EVIDENCE.md#task-11-ci-and-final-review-2026-12-03).
 - **Desktop (`v0.2.0`):** Published desktop installers target Windows x64 (`Chunker_0.2.0_x64-setup.exe`), Ubuntu x86-64 (`Chunker_0.2.0_amd64.deb`), Linux x86-64 (`Chunker_0.2.0_amd64.AppImage`), and macOS Apple Silicon (`Chunker_0.2.0_aarch64.dmg`). All `v0.2.0` packages are unsigned, and the Apple Silicon `.dmg` is unnotarized and has not been smoke-tested on a Mac.
 
 Windows is the primary development platform. The opt-in 10 GiB round trip and performance benchmarks ran on Windows only. Real Ctrl+C delivery and live progress rendering in an interactive terminal remain unverified.
