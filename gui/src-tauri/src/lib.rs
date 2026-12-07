@@ -215,8 +215,71 @@ fn cancel_operation(state: tauri::State<'_, JobRunner>) -> Result<(), GuiError> 
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn set_windows_large_icon(window: &tauri::WebviewWindow) {
+    use std::{ffi::c_void, ptr};
+    use tauri::utils::platform::WINDOWS_APP_ICON_RESOURCE_ID;
+
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTSIZE: u32 = 0x0040;
+    const LR_SHARED: u32 = 0x8000;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_BIG: usize = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LoadImageW(
+            module: *mut c_void,
+            name: *const u16,
+            image_type: u32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> *mut c_void;
+        fn SendMessageW(window: *mut c_void, message: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+
+    // SAFETY: A null name selects this process's executable. The icon ordinal
+    // is encoded as a Win32 resource pointer. LR_SHARED keeps the icon valid
+    // for the lifetime of the executable, and setup runs on the window's thread.
+    unsafe {
+        let module = GetModuleHandleW(ptr::null());
+        if module.is_null() {
+            return;
+        }
+        let icon = LoadImageW(
+            module,
+            ptr::without_provenance(WINDOWS_APP_ICON_RESOURCE_ID as usize),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        );
+        if !icon.is_null() {
+            SendMessageW(hwnd.0, WM_SETICON, ICON_BIG, icon.addr() as isize);
+        }
+    }
+}
+
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "windows")]
+    let builder = builder.setup(|app| {
+        if let Some(window) = app.get_webview_window("main") {
+            set_windows_large_icon(&window);
+        }
+        Ok(())
+    });
+    let app = builder
         .manage(JobRunner::new())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
