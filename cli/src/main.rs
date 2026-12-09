@@ -316,6 +316,20 @@ mod tests {
         assert_eq!(code2, 1);
         let expected2 = "error: Hash mismatch for chunk.chk: expected e, got a\n";
         assert_eq!(String::from_utf8_lossy(&stderr2), expected2);
+
+        let mut stderr3 = Vec::new();
+        let dest3 = PathBuf::from("out/restored.bin");
+        let err3 = ChunkerError::MergeDurabilityUnconfirmed {
+            destination: dest3.clone(),
+            source: std::io::Error::other("simulated eio"),
+        };
+        let code3 = report_result(&mut stderr3, &Err(err3));
+        assert_eq!(code3, 1);
+        let expected3 = format!(
+            "error: Merged file is in place at {}, but crash durability could not be confirmed: simulated eio. A normal retry will find the destination already exists. Using --force repeats the merge.\n",
+            dest3.display()
+        );
+        assert_eq!(String::from_utf8_lossy(&stderr3), expected3);
     }
 
     #[test]

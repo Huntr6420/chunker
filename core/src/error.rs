@@ -32,6 +32,15 @@ pub enum ChunkerError {
     DestinationAlreadyExists(PathBuf),
 
     #[error(
+        "Merged file is in place at {destination}, but crash durability could not be confirmed: {source}. A normal retry will find the destination already exists. Using --force repeats the merge."
+    )]
+    MergeDurabilityUnconfirmed {
+        destination: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error(
         "Insufficient disk space on {target}: required {required} bytes, available {available} bytes"
     )]
     InsufficientSpace {

@@ -2022,3 +2022,82 @@ test('source-card basename treats POSIX backslashes literally, trims Windows tra
   await dom.el['verify-submit'].trigger('click');
   assert.equal(invoked[1].args.bundlePath, 'C:\\work\\bundle.chunks\\');
 });
+
+test('MergeDurabilityUnconfirmed replaces Finalizing with terminal warning, displays path, unlocks controls, and skips consent or retry', async () => {
+  const mergeDeferred = createDeferred();
+  const invokes = [];
+  let askCalls = 0;
+
+  const { doc, win, el } = createFakeDom();
+  const tauri = createFakeTauri({
+    invoke: async (cmd, args) => {
+      invokes.push({ cmd, args });
+      return mergeDeferred.promise;
+    },
+    ask: async () => {
+      askCalls += 1;
+      return true;
+    },
+  });
+
+  app.mountUi({ document: doc, window: win, tauri });
+
+  await el['tab-merge'].trigger('click');
+  el['merge-bundle-path'].value = '/work/sample.bin.chunks';
+  el['merge-output-path'].value = '/work/restored.bin';
+
+  const submitPromise = el['merge-submit'].trigger('click');
+  assert.equal(invokes.length, 1);
+  assert.equal(invokes[0].cmd, 'run_merge');
+  assert.equal(invokes[0].args.force, false);
+  assert.equal(el['merge-submit'].disabled, true);
+  assert.equal(el['cancel-button'].disabled, false);
+
+  invokes[0].args.onProgress.onmessage({
+    kind: 'Merge',
+    current_chunk: 0,
+    total_chunks: 1,
+    bytes_processed: 1024,
+    total_bytes: 1024,
+  });
+
+  assert.equal(el['status-badge'].textContent, 'Finalizing');
+  assert.equal(el['status-panel'].dataset.state, 'finalizing');
+  assert.equal(el['status-result-title'].textContent, 'Finishing operation');
+
+  const expectedMessage =
+    "Merged, but couldn't confirm it's safely on disk. Output: /work/restored.bin. Directory sync error: Input/output error (os error 5).";
+  mergeDeferred.reject({
+    code: 'MergeDurabilityUnconfirmed',
+    message: expectedMessage,
+    path: '/work/restored.bin',
+  });
+  await submitPromise;
+
+  assert.equal(el['status-panel'].dataset.state, 'warning');
+  assert.equal(el['status-badge'].textContent, 'Warning');
+  assert.equal(el['status-badge'].className, 'badge badge-warning');
+  assert.equal(
+    el['status-result-title'].textContent,
+    "Merged, but couldn't confirm it's safely on disk",
+  );
+  assert.equal(el['status-message'].textContent, expectedMessage);
+  assert.equal(el['status-message'].textContent.includes('/work/restored.bin'), true);
+  assert.equal(
+    ['Completed', 'Done', 'Error', 'Cancelled', 'Finalizing'].includes(el['status-badge'].textContent),
+    false,
+  );
+  assert.equal(
+    ['Complete', 'Operation failed', 'Operation cancelled', 'Finishing operation'].includes(
+      el['status-result-title'].textContent,
+    ),
+    false,
+  );
+  assert.equal(el['merge-submit'].disabled, false);
+  assert.equal(el['merge-bundle-path'].disabled, false);
+  assert.equal(el['merge-output-path'].disabled, false);
+  assert.equal(el['tab-split'].disabled, false);
+  assert.equal(el['cancel-button'].disabled, true);
+  assert.equal(askCalls, 0);
+  assert.equal(invokes.length, 1);
+});

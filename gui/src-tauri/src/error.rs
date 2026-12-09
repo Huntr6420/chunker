@@ -80,6 +80,17 @@ impl GuiError {
                 message: format!("File already exists: {}", dest_path.display()),
                 path: dest_path.to_str().map(str::to_owned),
             },
+            ChunkerError::MergeDurabilityUnconfirmed {
+                destination,
+                source,
+            } => Self {
+                code: "MergeDurabilityUnconfirmed".to_string(),
+                message: format!(
+                    "Merged, but couldn't confirm it's safely on disk. Output: {}. Directory sync error: {source}.",
+                    destination.display()
+                ),
+                path: destination.to_str().map(str::to_owned),
+            },
             ChunkerError::InsufficientSpace {
                 required,
                 available,
@@ -120,7 +131,7 @@ mod tests {
     use super::GuiError;
 
     #[test]
-    fn maps_all_ten_core_variants_and_gui_lifecycle_errors() {
+    fn maps_all_eleven_core_variants_and_gui_lifecycle_errors() {
         let arg = GuiError::from(ChunkerError::InvalidArgument(
             "chunk size must be at least 1 MiB".to_string(),
         ));
@@ -196,6 +207,24 @@ mod tests {
         );
         assert_eq!(exists_err.path.as_deref(), Some("resolved/output.bin"));
 
+        let durability_dest = PathBuf::from("resolved/durability.bin");
+        let durability_err = GuiError::from(ChunkerError::MergeDurabilityUnconfirmed {
+            destination: durability_dest.clone(),
+            source: io::Error::other("simulated dir sync error"),
+        });
+        assert_eq!(durability_err.code, "MergeDurabilityUnconfirmed");
+        assert_eq!(
+            durability_err.message,
+            format!(
+                "Merged, but couldn't confirm it's safely on disk. Output: {}. Directory sync error: simulated dir sync error.",
+                durability_dest.display()
+            )
+        );
+        assert_eq!(
+            durability_err.path.as_deref(),
+            Some("resolved/durability.bin")
+        );
+
         let space_target = PathBuf::from("bundle/out");
         let space_err = GuiError::from(ChunkerError::InsufficientSpace {
             required: 4096,
@@ -244,10 +273,15 @@ mod tests {
         let serialized = serde_json::to_value(&exists_err).expect("GuiError must serialize");
         assert_eq!(serialized["code"], "DestinationAlreadyExists");
         assert_eq!(serialized["path"], "resolved/output.bin");
+
+        let serialized_durability =
+            serde_json::to_value(&durability_err).expect("GuiError durability must serialize");
+        assert_eq!(serialized_durability["code"], "MergeDurabilityUnconfirmed");
+        assert_eq!(serialized_durability["path"], "resolved/durability.bin");
     }
 
     #[test]
-    fn non_utf8_destination_already_exists_omits_path_and_keeps_display_message() {
+    fn non_utf8_paths_omit_path_and_keep_display_message() {
         #[cfg(windows)]
         let non_utf8: PathBuf = {
             use std::ffi::OsString;
@@ -268,5 +302,19 @@ mod tests {
             format!("File already exists: {}", non_utf8.display())
         );
         assert_eq!(mapped.path, None);
+
+        let mapped_durability = GuiError::from(ChunkerError::MergeDurabilityUnconfirmed {
+            destination: non_utf8.clone(),
+            source: io::Error::other("sync fail"),
+        });
+        assert_eq!(mapped_durability.code, "MergeDurabilityUnconfirmed");
+        assert_eq!(
+            mapped_durability.message,
+            format!(
+                "Merged, but couldn't confirm it's safely on disk. Output: {}. Directory sync error: sync fail.",
+                non_utf8.display()
+            )
+        );
+        assert_eq!(mapped_durability.path, None);
     }
 }
