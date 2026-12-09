@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "hash_algorithm": "blake3",
+  "original_file": {
+    "name": "archive.tar.gz",
+    "size_bytes": 10000,
+    "blake3": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "chunk_size_bytes": 4096,
+  "total_chunks": 3,
+  "chunks": [
+    {
+      "index": 0,
+      "file_name": "part-0000.chk",
+      "size_bytes": 4096,
+      "blake3": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "index": 1,
+      "file_name": "part-0001.chk",
+      "size_bytes": 4096,
+      "blake3": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "index": 2,
+      "file_name": "part-0002.chk",
+      "size_bytes": 1808,
+      "blake3": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  ]
+}

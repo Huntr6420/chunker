@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hash_algorithm": "blake3",
+  "original_file": {
+    "name": "empty.bin",
+    "size_bytes": 0,
+    "blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+  },
+  "chunk_size_bytes": 1024,
+  "total_chunks": 0,
+  "chunks": []
+}

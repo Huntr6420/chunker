@@ -1,0 +1,23 @@
+[package]
+name = "chunker-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+chunker-core = { path = "../core" }
+libfuzzer-sys = "0.4"
+serde_json = "1.0"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
