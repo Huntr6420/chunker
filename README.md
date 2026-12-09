@@ -24,14 +24,10 @@ Download desktop installers, `SHA256SUMS`, and per-OS install steps from the [Ch
 
 ## Try the desktop app
 
-Walk through a full Split → Verify → Merge round trip with a sample file such as `studio-sample.bin` (~3 MiB; `3,145,745 bytes` in the Windows captures shown here):
+Walk through a full Split → Verify → Merge round trip with a sample file such as `studio-sample.bin` (~3 MiB; `3,145,745 bytes` in the Light mode capture above):
 
 1. **Split:** Open **Split**, choose `studio-sample.bin`, keep the default chunk size of `500 MiB` (or choose another whole MiB size), and click **Split file**. Chunker creates `studio-sample.bin.chunks` with `manifest.json` and `part-0000.chk` (shown in the Windows Light mode capture at the top of this page).
 2. **Verify:** Switch to **Verify**, select `studio-sample.bin.chunks`, and click **Verify bundle**. Chunker validates `manifest.json`, checks chunk byte sizes and per-chunk BLAKE3 digests, and confirms the whole-file master hash without modifying the bundle.
-
-![Windows capture of Chunker desktop app in Dark mode after verifying studio-sample.bin.chunks](assets/screenshots/chunker-v0.2.0-verify-dark.png)
-
-*Windows capture: Dark mode after verifying `studio-sample.bin.chunks`.*
 
 3. **Merge:** Switch to **Merge**, select `studio-sample.bin.chunks`, choose **Save as…**, name the output `restored.bin`, then click **Merge file**.
 
@@ -53,6 +49,10 @@ Paste this whole block into PowerShell from the folder containing both files and
 ```
 
 Chunker’s **Verify** step uses the bundle manifest’s BLAKE3 hashes to check each chunk and the reconstructed whole file. The PowerShell command independently compares the SHA-256 hashes of the original and restored files. The recorded sample hash (`2EA15CE7777A49C0208D9825DE4201ADD0BC4695E65721DA41D5EFF0F0471857`) came from merging the same bundle with the CLI and comparing `restored.bin` with `studio-sample.bin`.
+
+![Windows capture of the Chunker Split screen in Dark mode with no file selected](assets/screenshots/chunker-v0.2.0-split-dark.png)
+
+*Windows capture of the Split screen in Dark mode.*
 
 ## CLI quick start
 
@@ -177,7 +177,7 @@ The first Ctrl+C requests cancellation. When the operation observes it, cleanup 
 - **Core and CLI (`v0.1.0` baseline):** Formatting, Clippy, and workspace tests passed on Windows, Ubuntu, and macOS with Rust 1.85.0 in [Task 11 CI](https://github.com/Yashdate-1199/chunker/actions/runs/46967084853) at commit `fdc96d1`. Cargo reported 278 passes on Windows, 252 on Ubuntu, and 252 on macOS. Those totals include 1, 5, and 2 tests, respectively, that returned early because the runner lacked the required filesystem capability. The reviewed logs are summarized in [the Task 11 evidence](docs/superpowers/EVIDENCE.md#task-11-ci-and-final-review-2026-12-03).
 - **Desktop (`v0.2.0`):** Published desktop installers target Windows x64 (`Chunker_0.2.0_x64-setup.exe`), Ubuntu x86-64 (`Chunker_0.2.0_amd64.deb`), Linux x86-64 (`Chunker_0.2.0_amd64.AppImage`), and macOS Apple Silicon (`Chunker_0.2.0_aarch64.dmg`). All `v0.2.0` packages are unsigned, and the Apple Silicon `.dmg` is unnotarized and has not been smoke-tested on a Mac.
 
-Windows is the primary development platform. The opt-in 10 GiB round trip and performance benchmarks ran on Windows only. Real Ctrl+C delivery and live progress rendering in an interactive terminal remain unverified.
+Windows is the primary development platform. The opt-in 10 GiB round trip and performance benchmarks ran on Windows only. See the [v0.2.0 Windows CLI benchmark](docs/benchmarks/v0.2.0-windows-cli.md) for throughput and peak process memory by operation. Real Ctrl+C delivery and live progress rendering in an interactive terminal remain unverified.
 
 Compression, content-defined chunking, parallel chunk I/O, and encryption are outside the scope of `v0.2.0`.
 
