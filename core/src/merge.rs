@@ -491,6 +491,7 @@ where
         cancel_token,
         |manifest, dest| ensure_not_bundle_member(bundle, manifest, dest),
         |p| std::fs::canonicalize(p),
+        File::sync_all,
         on_progress,
     )
 }
@@ -516,6 +517,7 @@ where
         cancel_token,
         |manifest, dest| ensure_not_bundle_member_with_lookup(bundle, manifest, dest, &mut lookup),
         |p| std::fs::canonicalize(p),
+        File::sync_all,
         on_progress,
     )
 }
@@ -540,22 +542,27 @@ where
         cancel_token,
         |manifest, dest| ensure_not_bundle_member(bundle, manifest, dest),
         canonicalize_bundle,
+        File::sync_all,
         on_progress,
     )
 }
 
-fn merge_bundle_inner<G, C, F>(
+// Carries production and test injection seams for member checks, canonicalization, sync, and progress.
+#[allow(clippy::too_many_arguments)]
+fn merge_bundle_inner<G, C, S, F>(
     bundle: &Path,
     output: Option<&Path>,
     force: bool,
     cancel_token: Option<&Arc<AtomicBool>>,
     check_member: G,
     canonicalize_bundle: C,
+    sync: S,
     on_progress: F,
 ) -> Result<PathBuf, ChunkerError>
 where
     G: FnOnce(&Manifest, &Path) -> Result<(), ChunkerError>,
     C: FnMut(&Path) -> std::io::Result<PathBuf>,
+    S: FnOnce(&File) -> std::io::Result<()>,
     F: FnMut(ProgressEvent),
 {
     // 1. Cancellation check before filesystem I/O
@@ -676,7 +683,7 @@ where
             on_progress,
         )?;
 
-        tmp_file.sync_all()?;
+        sync(&tmp_file)?;
     }
 
     // 5. Without force, re-check whether destination exists before rename
@@ -1143,6 +1150,7 @@ mod tests {
                 ensure_not_bundle_member(&bundle_arg, manifest, dest)
             },
             |p| std::fs::canonicalize(p),
+            File::sync_all,
             |_| {},
         )
         .expect("forced omitted-output merge must succeed");
@@ -1198,5 +1206,155 @@ mod tests {
                 other => panic!("expected InvalidArgument for `{raw}`, got {other:?}"),
             }
         }
+    }
+
+    fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let file = File::open(path)?;
+        let mut reader = file.take((max_bytes as u64).saturating_add(1));
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0u8; 4096];
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        assert!(
+            buf.len() <= max_bytes,
+            "read from {} exceeded bound of {max_bytes} bytes",
+            path.display()
+        );
+        Ok(buf)
+    }
+
+    #[test]
+    fn test_wrapper_sync_failure_preserves_destination_and_cleans_tmp() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let source_bytes = b"chunker sync failure recovery payload -- original bytes";
+        let src_path = staging.join("sample.bin");
+        std::fs::write(&src_path, source_bytes).unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+
+        let dest_path = dest_dir.join("restored.bin");
+        let old_dest_bytes = b"preexisting-dest";
+        assert_ne!(old_dest_bytes.len(), source_bytes.len());
+        std::fs::write(&dest_path, old_dest_bytes).unwrap();
+
+        let expected_tmp_path = make_tmp_path(&dest_path);
+        assert!(
+            !expected_tmp_path.exists(),
+            "temporary output {} must not exist before merge",
+            expected_tmp_path.display()
+        );
+
+        let mut sync_calls = 0usize;
+        let mut observed_tmp_len: Option<u64> = None;
+        let mut observed_tmp_exists: Option<bool> = None;
+        let mut observed_dest_during_sync: Option<Vec<u8>> = None;
+
+        let res = merge_bundle_inner(
+            &summary.bundle_path,
+            Some(&dest_path),
+            true,
+            None,
+            |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
+            |p| std::fs::canonicalize(p),
+            |tmp_file| {
+                sync_calls += 1;
+                observed_tmp_len = Some(
+                    tmp_file
+                        .metadata()
+                        .expect("open temporary file metadata during sync")
+                        .len(),
+                );
+                observed_tmp_exists = Some(expected_tmp_path.exists());
+                observed_dest_during_sync = Some(
+                    read_bounded(&dest_path, 4096).expect("read existing destination during sync"),
+                );
+                Err(std::io::Error::other(
+                    "synthetic merge temporary output sync failure",
+                ))
+            },
+            |_| {},
+        );
+
+        // a. Sync closure ran, temporary file had full expected length, .tmp existed,
+        //    and destination still held its old bytes at sync time.
+        assert_eq!(sync_calls, 1, "sync closure must run once");
+        assert_eq!(
+            observed_tmp_len,
+            Some(source_bytes.len() as u64),
+            "temporary output must have full expected length before sync"
+        );
+        assert_eq!(
+            observed_tmp_exists,
+            Some(true),
+            "expected temporary path {} must exist during sync",
+            expected_tmp_path.display()
+        );
+        assert_eq!(
+            observed_dest_during_sync.as_deref(),
+            Some(old_dest_bytes.as_slice()),
+            "destination must still hold its old bytes during sync"
+        );
+
+        // b. Destination still contains those exact old bytes after Merge returns.
+        let dest_after_failure =
+            read_bounded(&dest_path, 4096).expect("read destination after sync failure");
+        assert_eq!(
+            dest_after_failure, old_dest_bytes,
+            "destination must remain unchanged after sync failure"
+        );
+
+        // c. Expected .tmp path is absent after Merge returns.
+        assert!(
+            !expected_tmp_path.exists()
+                && matches!(
+                    std::fs::symlink_metadata(&expected_tmp_path),
+                    Err(ref e) if e.kind() == ErrorKind::NotFound
+                ),
+            "expected temporary path {} to be removed after sync failure",
+            expected_tmp_path.display()
+        );
+
+        // d. Result is ChunkerError::Io with exact injected kind, inner message, and outer display text.
+        match res {
+            Err(ref err @ ChunkerError::Io(ref io_err)) => {
+                assert_eq!(io_err.kind(), ErrorKind::Other);
+                assert_eq!(
+                    io_err.to_string(),
+                    "synthetic merge temporary output sync failure"
+                );
+                assert_eq!(
+                    err.to_string(),
+                    "I/O error: synthetic merge temporary output sync failure"
+                );
+            }
+            other => panic!("expected ChunkerError::Io from sync failure, got {other:?}"),
+        }
+
+        // Retry through public merge_bundle with force=true and verify restored bytes.
+        let retried_path = merge_bundle(&summary.bundle_path, Some(&dest_path), true, None, |_| {})
+            .expect("retry through public merge_bundle with force=true must succeed");
+        assert_eq!(retried_path, dest_path);
+
+        let restored_bytes =
+            read_bounded(&dest_path, 4096).expect("read destination after successful retry");
+        assert_eq!(restored_bytes, source_bytes);
+        assert!(
+            !expected_tmp_path.exists(),
+            "temporary path {} must be absent after successful retry",
+            expected_tmp_path.display()
+        );
     }
 }
