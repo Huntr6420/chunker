@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "hash_algorithm": "blake3",
+  "original_file": {
+    "name": "single.bin",
+    "size_bytes": 65536,
+    "blake3": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "chunk_size_bytes": 65536,
+  "total_chunks": 1,
+  "chunks": [
+    {
+      "index": 0,
+      "file_name": "part-0000.chk",
+      "size_bytes": 65536,
+      "blake3": "1111111111111111111111111111111111111111111111111111111111111111"
+    }
+  ]
+}

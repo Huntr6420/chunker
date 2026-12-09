@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "hash_algorithm": "blake3",
+  "original_file": {
+    "name": "large-metadata-only.iso",
+    "size_bytes": 18446744073709551615,
+    "blake3": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+  },
+  "chunk_size_bytes": 9223372036854775808,
+  "total_chunks": 2,
+  "chunks": [
+    {
+      "index": 0,
+      "file_name": "part-0000.chk",
+      "size_bytes": 9223372036854775808,
+      "blake3": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "index": 1,
+      "file_name": "part-0001.chk",
+      "size_bytes": 9223372036854775807,
+      "blake3": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  ]
+}

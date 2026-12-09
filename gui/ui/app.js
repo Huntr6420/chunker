@@ -219,6 +219,23 @@
           locked: false,
           canCancel: false,
         };
+      case 'warning':
+        return {
+          badge: 'Warning',
+          badgeClass: 'badge-warning',
+          stateKey: 'warning',
+          phaseLabel: 'Warning',
+          resultTitle: "Merged, but couldn't confirm it's safely on disk",
+          chunkText: metrics.chunkText,
+          bytesText: metrics.bytesText,
+          percent: metrics.percent,
+          message:
+            state.detail ||
+            "Merged, but couldn't confirm it's safely on disk.",
+          reuseText: '',
+          locked: false,
+          canCancel: false,
+        };
       case 'error':
       default:
         return {
@@ -831,6 +848,11 @@
         revealStatusTarget(el.statusResult);
       } else if (err.code === 'Cancelled') {
         statusState.phase = 'cancelled';
+        statusState.detail = err.message;
+        renderStatus();
+        revealStatusTarget(el.statusResult);
+      } else if (err.code === 'MergeDurabilityUnconfirmed') {
+        statusState.phase = 'warning';
         statusState.detail = err.message;
         renderStatus();
         revealStatusTarget(el.statusResult);

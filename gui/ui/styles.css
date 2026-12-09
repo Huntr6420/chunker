@@ -873,7 +873,8 @@ body {
 }
 
 .badge-finalizing,
-.badge-cancelling {
+.badge-cancelling,
+.badge-warning {
   color: var(--gold);
 }
 
@@ -997,7 +998,8 @@ body {
   color: var(--green);
 }
 
-.studio-status[data-state="finalizing"] .studio-result-title {
+.studio-status[data-state="finalizing"] .studio-result-title,
+.studio-status[data-state="warning"] .studio-result-title {
   color: var(--gold);
 }
 

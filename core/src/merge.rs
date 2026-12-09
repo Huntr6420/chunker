@@ -469,6 +469,136 @@ where
     }
 }
 
+struct MergeSyncHooks<S, D> {
+    sync_tmp: S,
+    sync_dir: D,
+}
+
+impl MergeSyncHooks<fn(&File) -> std::io::Result<()>, fn(&Path) -> std::io::Result<()>> {
+    fn production() -> Self {
+        Self {
+            sync_tmp: File::sync_all,
+            sync_dir: sync_output_parent_dir,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_dir_sync_errno(raw_errno: Option<i32>, einval: i32, eopnotsupp: i32) -> bool {
+    matches!(raw_errno, Some(code) if code == einval || code == eopnotsupp)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sync_dir_pipeline<O, M, S, U>(
+    parent: &Path,
+    open_parent: O,
+    is_confirmed_dir: M,
+    sync_handle: S,
+    is_unsupported_sync_error: U,
+) -> std::io::Result<()>
+where
+    O: FnOnce(&Path) -> std::io::Result<File>,
+    M: FnOnce(&File) -> std::io::Result<bool>,
+    S: FnOnce(&File) -> std::io::Result<()>,
+    U: FnOnce(&std::io::Error) -> bool,
+{
+    let dir = open_parent(parent)?;
+    if !is_confirmed_dir(&dir)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("Output parent is not a directory: {}", parent.display()),
+        ));
+    }
+    match sync_handle(&dir) {
+        Ok(()) => Ok(()),
+        Err(err) if is_unsupported_sync_error(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_errno {
+    // Verified against Linux kernel UAPI `include/uapi/asm-generic/errno-base.h`,
+    // `include/uapi/asm-generic/errno.h`, and `arch/{powerpc,mips,sparc}/include/uapi/asm/errno.h`.
+    // Only MIPS and SPARC override EOPNOTSUPP/ENOSYS/EDQUOT among standard Rust Linux targets;
+    // generic/x86/arm/aarch64/riscv32/riscv64/csky/hexagon/loongarch64/powerpc/s390x use asm-generic.
+    // On Linux glibc and musl, `ENOTSUP` aliases `EOPNOTSUPP`.
+    pub const LINUX_EINVAL: i32 = 22;
+
+    pub const LINUX_EOPNOTSUPP: i32 = if cfg!(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+    )) {
+        122
+    } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        45
+    } else {
+        95
+    };
+
+    #[cfg(test)]
+    pub const LINUX_ENOSYS: i32 = if cfg!(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+    )) {
+        89
+    } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        90
+    } else {
+        38
+    };
+
+    #[cfg(test)]
+    pub const LINUX_EDQUOT: i32 = if cfg!(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+    )) {
+        1133
+    } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        69
+    } else {
+        122
+    };
+}
+
+#[cfg(target_os = "linux")]
+use linux_errno::*;
+
+#[cfg(target_os = "linux")]
+fn is_linux_dir_sync_unsupported(err: &std::io::Error) -> bool {
+    classify_linux_dir_sync_errno(err.raw_os_error(), LINUX_EINVAL, LINUX_EOPNOTSUPP)
+}
+
+#[cfg(target_os = "linux")]
+fn sync_linux_parent_dir_with<S>(parent: &Path, sync_handle: S) -> std::io::Result<()>
+where
+    S: FnOnce(&File) -> std::io::Result<()>,
+{
+    sync_dir_pipeline(
+        parent,
+        |p| File::open(p),
+        |dir| Ok(dir.metadata()?.is_dir()),
+        sync_handle,
+        is_linux_dir_sync_unsupported,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn sync_output_parent_dir(parent: &Path) -> std::io::Result<()> {
+    sync_linux_parent_dir_with(parent, File::sync_all)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_output_parent_dir(_parent: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Merges chunk files from a bundle directory back into the original file.
 ///
 /// If `output` is `None`, the original filename is placed beside the bundle directory.
@@ -491,7 +621,7 @@ where
         cancel_token,
         |manifest, dest| ensure_not_bundle_member(bundle, manifest, dest),
         |p| std::fs::canonicalize(p),
-        File::sync_all,
+        MergeSyncHooks::production(),
         on_progress,
     )
 }
@@ -517,7 +647,7 @@ where
         cancel_token,
         |manifest, dest| ensure_not_bundle_member_with_lookup(bundle, manifest, dest, &mut lookup),
         |p| std::fs::canonicalize(p),
-        File::sync_all,
+        MergeSyncHooks::production(),
         on_progress,
     )
 }
@@ -542,27 +672,28 @@ where
         cancel_token,
         |manifest, dest| ensure_not_bundle_member(bundle, manifest, dest),
         canonicalize_bundle,
-        File::sync_all,
+        MergeSyncHooks::production(),
         on_progress,
     )
 }
 
-// Carries production and test injection seams for member checks, canonicalization, sync, and progress.
+// Carries production and test injection seams for member checks, canonicalization, sync hooks, and progress.
 #[allow(clippy::too_many_arguments)]
-fn merge_bundle_inner<G, C, S, F>(
+fn merge_bundle_inner<G, C, S, D, F>(
     bundle: &Path,
     output: Option<&Path>,
     force: bool,
     cancel_token: Option<&Arc<AtomicBool>>,
     check_member: G,
     canonicalize_bundle: C,
-    sync: S,
+    hooks: MergeSyncHooks<S, D>,
     on_progress: F,
 ) -> Result<PathBuf, ChunkerError>
 where
     G: FnOnce(&Manifest, &Path) -> Result<(), ChunkerError>,
     C: FnMut(&Path) -> std::io::Result<PathBuf>,
     S: FnOnce(&File) -> std::io::Result<()>,
+    D: FnOnce(&Path) -> std::io::Result<()>,
     F: FnMut(ProgressEvent),
 {
     // 1. Cancellation check before filesystem I/O
@@ -683,7 +814,7 @@ where
             on_progress,
         )?;
 
-        sync(&tmp_file)?;
+        (hooks.sync_tmp)(&tmp_file)?;
     }
 
     // 5. Without force, re-check whether destination exists before rename
@@ -701,6 +832,14 @@ where
 
     // Disarm guard after successful rename
     guard.disarm();
+
+    // Sync the destination parent directory after rename without post-rename cancellation or rollback.
+    if let Err(source) = (hooks.sync_dir)(parent) {
+        return Err(ChunkerError::MergeDurabilityUnconfirmed {
+            destination,
+            source,
+        });
+    }
     Ok(destination)
 }
 
@@ -1150,7 +1289,10 @@ mod tests {
                 ensure_not_bundle_member(&bundle_arg, manifest, dest)
             },
             |p| std::fs::canonicalize(p),
-            File::sync_all,
+            MergeSyncHooks {
+                sync_tmp: File::sync_all,
+                sync_dir: |_: &Path| Ok(()),
+            },
             |_| {},
         )
         .expect("forced omitted-output merge must succeed");
@@ -1258,6 +1400,7 @@ mod tests {
         );
 
         let mut sync_calls = 0usize;
+        let mut dir_sync_calls = 0usize;
         let mut observed_tmp_len: Option<u64> = None;
         let mut observed_tmp_exists: Option<bool> = None;
         let mut observed_dest_during_sync: Option<Vec<u8>> = None;
@@ -1269,23 +1412,35 @@ mod tests {
             None,
             |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
             |p| std::fs::canonicalize(p),
-            |tmp_file| {
-                sync_calls += 1;
-                observed_tmp_len = Some(
-                    tmp_file
-                        .metadata()
-                        .expect("open temporary file metadata during sync")
-                        .len(),
-                );
-                observed_tmp_exists = Some(expected_tmp_path.exists());
-                observed_dest_during_sync = Some(
-                    read_bounded(&dest_path, 4096).expect("read existing destination during sync"),
-                );
-                Err(std::io::Error::other(
-                    "synthetic merge temporary output sync failure",
-                ))
+            MergeSyncHooks {
+                sync_tmp: |tmp_file: &File| {
+                    sync_calls += 1;
+                    observed_tmp_len = Some(
+                        tmp_file
+                            .metadata()
+                            .expect("open temporary file metadata during sync")
+                            .len(),
+                    );
+                    observed_tmp_exists = Some(expected_tmp_path.exists());
+                    observed_dest_during_sync = Some(
+                        read_bounded(&dest_path, 4096)
+                            .expect("read existing destination during sync"),
+                    );
+                    Err(std::io::Error::other(
+                        "synthetic merge temporary output sync failure",
+                    ))
+                },
+                sync_dir: |_: &Path| {
+                    dir_sync_calls += 1;
+                    Ok(())
+                },
             },
             |_| {},
+        );
+
+        assert_eq!(
+            dir_sync_calls, 0,
+            "dir sync must not run on temp sync failure"
         );
 
         // a. Sync closure ran, temporary file had full expected length, .tmp existed,
@@ -1356,5 +1511,716 @@ mod tests {
             "temporary path {} must be absent after successful retry",
             expected_tmp_path.display()
         );
+    }
+
+    #[test]
+    fn test_wrapper_dir_sync_receives_output_parent_different_from_bundle_and_observes_new_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        let output_parent = temp.path().join("output_parent");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+        std::fs::create_dir_all(&output_parent).unwrap();
+
+        let source_bytes = b"dir sync output parent differs from bundle parent";
+        let src_path = staging.join("sample.bin");
+        std::fs::write(&src_path, source_bytes).unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+
+        let dest_path = output_parent.join("restored.bin");
+        let expected_tmp = make_tmp_path(&dest_path);
+        assert_ne!(bundle_parent, output_parent);
+
+        let mut dir_sync_calls = 0usize;
+        let mut observed_parent: Option<PathBuf> = None;
+        let mut observed_bytes: Option<Vec<u8>> = None;
+        let mut observed_tmp_absent: Option<bool> = None;
+
+        let returned = merge_bundle_inner(
+            &summary.bundle_path,
+            Some(&dest_path),
+            false,
+            None,
+            |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
+            |p| std::fs::canonicalize(p),
+            MergeSyncHooks {
+                sync_tmp: File::sync_all,
+                sync_dir: |parent: &Path| {
+                    dir_sync_calls += 1;
+                    observed_parent = Some(parent.to_path_buf());
+                    observed_bytes = dest_path.exists().then(|| {
+                        read_bounded(&dest_path, 4096).expect("read destination at dir sync")
+                    });
+                    observed_tmp_absent = Some(!expected_tmp.exists());
+                    Ok(())
+                },
+            },
+            |_| {},
+        )
+        .expect("merge with directory sync hook must succeed");
+
+        assert_eq!(returned, dest_path);
+        assert_eq!(dir_sync_calls, 1, "directory sync hook must run once");
+        assert_eq!(observed_parent.as_deref(), Some(output_parent.as_path()));
+        assert_eq!(observed_bytes.as_deref(), Some(source_bytes.as_slice()));
+        assert_eq!(observed_tmp_absent, Some(true));
+    }
+
+    #[test]
+    fn test_wrapper_bare_relative_output_syncs_dot_in_subprocess() {
+        const ENV_KEY: &str = "CHUNKER_SUBPROCESS_REL_MERGE_BUNDLE";
+        assert_eq!(safe_parent(Path::new("out.bin")), Path::new("."));
+
+        if let Some(bundle_os) = std::env::var_os(ENV_KEY) {
+            let bundle_path = PathBuf::from(bundle_os);
+            let mut dir_sync_calls = 0usize;
+            let mut observed_parent: Option<PathBuf> = None;
+            let mut observed_dest_bytes: Option<Vec<u8>> = None;
+            let mut observed_tmp_absent: Option<bool> = None;
+
+            let returned = merge_bundle_inner(
+                &bundle_path,
+                Some(Path::new("out.bin")),
+                false,
+                None,
+                |manifest, dest| ensure_not_bundle_member(&bundle_path, manifest, dest),
+                |p| std::fs::canonicalize(p),
+                MergeSyncHooks {
+                    sync_tmp: File::sync_all,
+                    sync_dir: |parent: &Path| {
+                        dir_sync_calls += 1;
+                        observed_parent = Some(parent.to_path_buf());
+                        observed_dest_bytes = Some(read_bounded(Path::new("out.bin"), 4096)?);
+                        observed_tmp_absent = Some(!make_tmp_path(Path::new("out.bin")).exists());
+                        Ok(())
+                    },
+                },
+                |_| {},
+            )
+            .expect("bare relative output merge must succeed");
+
+            assert_eq!(returned, Path::new("out.bin"));
+            assert_eq!(dir_sync_calls, 1);
+            assert_eq!(observed_parent.as_deref(), Some(Path::new(".")));
+            assert_eq!(
+                observed_dest_bytes.as_deref(),
+                Some(b"bare relative out.bin sync parent dot check".as_slice())
+            );
+            assert_eq!(observed_tmp_absent, Some(true));
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        let work_dir = temp.path().join("work_cwd");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let src_path = staging.join("sample.bin");
+        std::fs::write(&src_path, b"bare relative out.bin sync parent dot check").unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+
+        let exe = std::env::current_exe().expect("locate current test executable");
+        let output = std::process::Command::new(exe)
+            .current_dir(&work_dir)
+            .env(ENV_KEY, &summary.bundle_path)
+            .args([
+                "--exact",
+                "merge::tests::test_wrapper_bare_relative_output_syncs_dot_in_subprocess",
+                "--nocapture",
+            ])
+            .output()
+            .expect("run subprocess relative merge check");
+
+        assert!(
+            output.status.success(),
+            "subprocess relative merge check failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            read_bounded(&work_dir.join("out.bin"), 4096).unwrap(),
+            b"bare relative out.bin sync parent dot check"
+        );
+    }
+
+    #[test]
+    fn test_wrapper_forced_replacement_sync_dir_observes_new_bytes_and_preserves_output_on_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let new_bytes = b"fresh replacement payload for forced merge directory sync";
+        let src_path = staging.join("sample.bin");
+        std::fs::write(&src_path, new_bytes).unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+
+        let dest_path = dest_dir.join("restored.bin");
+        let old_bytes = b"old-destination-bytes";
+        std::fs::write(&dest_path, old_bytes).unwrap();
+        let expected_tmp = make_tmp_path(&dest_path);
+
+        let mut dir_sync_calls = 0usize;
+        let mut observed_bytes_during_sync: Option<Vec<u8>> = None;
+        let mut observed_tmp_absent: Option<bool> = None;
+
+        let res = merge_bundle_inner(
+            &summary.bundle_path,
+            Some(&dest_path),
+            true,
+            None,
+            |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
+            |p| std::fs::canonicalize(p),
+            MergeSyncHooks {
+                sync_tmp: File::sync_all,
+                sync_dir: |_: &Path| {
+                    dir_sync_calls += 1;
+                    observed_bytes_during_sync = Some(read_bounded(&dest_path, 4096)?);
+                    observed_tmp_absent = Some(!expected_tmp.exists());
+                    Err(std::io::Error::other("forced dir sync error"))
+                },
+            },
+            |_| {},
+        );
+
+        assert_eq!(dir_sync_calls, 1);
+        assert_eq!(
+            observed_bytes_during_sync.as_deref(),
+            Some(new_bytes.as_slice())
+        );
+        assert_eq!(observed_tmp_absent, Some(true));
+
+        let expected_display = format!(
+            "Merged file is in place at {}, but crash durability could not be confirmed: forced dir sync error. A normal retry will find the destination already exists. Using --force repeats the merge.",
+            dest_path.display()
+        );
+        match res {
+            Err(
+                ref err @ ChunkerError::MergeDurabilityUnconfirmed {
+                    ref destination,
+                    ref source,
+                },
+            ) => {
+                assert_eq!(destination, &dest_path);
+                assert_eq!(source.kind(), ErrorKind::Other);
+                assert_eq!(source.to_string(), "forced dir sync error");
+                assert_eq!(err.to_string(), expected_display);
+            }
+            other => panic!("expected MergeDurabilityUnconfirmed, got {other:?}"),
+        }
+
+        // New output remains in place (no rollback or deletion) and .tmp is gone.
+        assert_eq!(read_bounded(&dest_path, 4096).unwrap(), new_bytes);
+        assert!(!expected_tmp.exists());
+
+        // Normal retry sees DestinationAlreadyExists; --force repeats successfully.
+        assert!(matches!(
+            merge_bundle(&summary.bundle_path, Some(&dest_path), false, None, |_| {}),
+            Err(ChunkerError::DestinationAlreadyExists(ref p)) if p == &dest_path
+        ));
+        let forced = merge_bundle(&summary.bundle_path, Some(&dest_path), true, None, |_| {})
+            .expect("forced retry after unconfirmed durability must succeed");
+        assert_eq!(forced, dest_path);
+        assert_eq!(read_bounded(&dest_path, 4096).unwrap(), new_bytes);
+    }
+
+    #[test]
+    fn test_wrapper_dir_sync_eio_returns_merge_durability_unconfirmed() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let source_bytes = b"post-rename EIO durability unconfirmed payload";
+        let src_path = staging.join("sample.bin");
+        std::fs::write(&src_path, source_bytes).unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+
+        let dest_path = dest_dir.join("restored.bin");
+        let mut dir_sync_calls = 0usize;
+        let injected = std::io::Error::from_raw_os_error(5);
+        let expected_source_text = injected.to_string();
+
+        let res = merge_bundle_inner(
+            &summary.bundle_path,
+            Some(&dest_path),
+            false,
+            None,
+            |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
+            |p| std::fs::canonicalize(p),
+            MergeSyncHooks {
+                sync_tmp: File::sync_all,
+                sync_dir: |_: &Path| {
+                    dir_sync_calls += 1;
+                    Err(std::io::Error::from_raw_os_error(5))
+                },
+            },
+            |_| {},
+        );
+
+        assert_eq!(dir_sync_calls, 1);
+        let expected_display = format!(
+            "Merged file is in place at {}, but crash durability could not be confirmed: {}. A normal retry will find the destination already exists. Using --force repeats the merge.",
+            dest_path.display(),
+            expected_source_text
+        );
+        match res {
+            Err(
+                ref err @ ChunkerError::MergeDurabilityUnconfirmed {
+                    ref destination,
+                    ref source,
+                },
+            ) => {
+                assert_eq!(destination, &dest_path);
+                assert_eq!(source.raw_os_error(), Some(5));
+                assert_eq!(err.to_string(), expected_display);
+            }
+            other => panic!("expected MergeDurabilityUnconfirmed, got {other:?}"),
+        }
+
+        assert_eq!(read_bounded(&dest_path, 4096).unwrap(), source_bytes);
+        assert!(!make_tmp_path(&dest_path).exists());
+    }
+
+    #[test]
+    fn test_wrapper_failed_rename_never_calls_dir_sync_and_cleans_tmp() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let src_path = staging.join("sample.bin");
+        std::fs::write(&src_path, b"rename failure skips dir sync").unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+
+        let dest_path = dest_dir.join("restored.bin");
+        let expected_tmp = make_tmp_path(&dest_path);
+        let mut tmp_sync_calls = 0usize;
+        let mut dir_sync_calls = 0usize;
+
+        let res = merge_bundle_inner(
+            &summary.bundle_path,
+            Some(&dest_path),
+            true,
+            None,
+            |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
+            |p| std::fs::canonicalize(p),
+            MergeSyncHooks {
+                sync_tmp: |tmp_file: &File| {
+                    tmp_sync_calls += 1;
+                    tmp_file.sync_all()?;
+                    // Create a directory at dest_path so rename fails across platforms.
+                    std::fs::create_dir(&dest_path)?;
+                    Ok(())
+                },
+                sync_dir: |_: &Path| {
+                    dir_sync_calls += 1;
+                    Ok(())
+                },
+            },
+            |_| {},
+        );
+
+        assert_eq!(tmp_sync_calls, 1);
+        assert_eq!(
+            dir_sync_calls, 0,
+            "dir sync must never run on failed rename"
+        );
+        assert!(matches!(res, Err(ChunkerError::Io(_))), "got {res:?}");
+        assert!(!expected_tmp.exists());
+        assert!(dest_path.is_dir());
+    }
+
+    #[test]
+    fn test_wrapper_cancellation_before_rename_wins_without_calling_dir_sync_and_cleans_tmp() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let src_path = staging.join("sample.bin");
+        std::fs::write(&src_path, b"cancel before rename skips dir sync").unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+
+        let dest_path = dest_dir.join("restored.bin");
+        let expected_tmp = make_tmp_path(&dest_path);
+        let token = Arc::new(AtomicBool::new(false));
+        let mut tmp_sync_calls = 0usize;
+        let mut dir_sync_calls = 0usize;
+
+        let res = merge_bundle_inner(
+            &summary.bundle_path,
+            Some(&dest_path),
+            false,
+            Some(&token),
+            |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
+            |p| std::fs::canonicalize(p),
+            MergeSyncHooks {
+                sync_tmp: |tmp_file: &File| {
+                    tmp_sync_calls += 1;
+                    tmp_file.sync_all()?;
+                    token.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+                sync_dir: |_: &Path| {
+                    dir_sync_calls += 1;
+                    Ok(())
+                },
+            },
+            |_| {},
+        );
+
+        assert_eq!(tmp_sync_calls, 1);
+        assert_eq!(dir_sync_calls, 0);
+        assert!(matches!(res, Err(ChunkerError::Cancelled)), "got {res:?}");
+        assert!(!dest_path.exists());
+        assert!(!expected_tmp.exists());
+    }
+
+    #[test]
+    fn test_wrapper_cancellation_set_by_dir_sync_does_not_abort_or_override_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let payload = b"post-rename cancel token ignored";
+        let src_path = staging.join("sample.bin");
+        std::fs::write(&src_path, payload).unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+
+        // 1. Cancellation set inside a succeeding post-rename dir sync still succeeds.
+        let dest_ok = dest_dir.join("ok.bin");
+        let token_ok = Arc::new(AtomicBool::new(false));
+        let mut ok_dir_calls = 0usize;
+        let res_ok = merge_bundle_inner(
+            &summary.bundle_path,
+            Some(&dest_ok),
+            false,
+            Some(&token_ok),
+            |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
+            |p| std::fs::canonicalize(p),
+            MergeSyncHooks {
+                sync_tmp: File::sync_all,
+                sync_dir: |_: &Path| {
+                    ok_dir_calls += 1;
+                    token_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            },
+            |_| {},
+        );
+        assert_eq!(ok_dir_calls, 1);
+        assert_eq!(res_ok.unwrap(), dest_ok);
+        assert_eq!(read_bounded(&dest_ok, 4096).unwrap(), payload);
+
+        // 2. Cancellation set inside a failing post-rename dir sync preserves MergeDurabilityUnconfirmed.
+        let dest_err = dest_dir.join("err.bin");
+        let token_err = Arc::new(AtomicBool::new(false));
+        let mut err_dir_calls = 0usize;
+        let res_err = merge_bundle_inner(
+            &summary.bundle_path,
+            Some(&dest_err),
+            false,
+            Some(&token_err),
+            |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
+            |p| std::fs::canonicalize(p),
+            MergeSyncHooks {
+                sync_tmp: File::sync_all,
+                sync_dir: |_: &Path| {
+                    err_dir_calls += 1;
+                    token_err.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Err(std::io::Error::other("post-rename failure beats cancel"))
+                },
+            },
+            |_| {},
+        );
+        assert_eq!(err_dir_calls, 1);
+        assert!(
+            matches!(
+                res_err,
+                Err(ChunkerError::MergeDurabilityUnconfirmed { ref destination, .. })
+                if destination == &dest_err
+            ),
+            "expected MergeDurabilityUnconfirmed to win over post-rename cancel, got {res_err:?}"
+        );
+        assert_eq!(read_bounded(&dest_err, 4096).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_dir_sync_pipeline_stages_and_classifier() {
+        // Pure classifier against verified kernel UAPI errno numbers:
+        // EINVAL=22 (all); EOPNOTSUPP=95 (generic/x86_64/aarch64/powerpc/s390x/riscv64), 122 (mips), 45 (sparc);
+        // ENOSYS=38 (generic), 89 (mips), 90 (sparc); EIO=5; ENOSPC=28; EDQUOT=122 (generic).
+        assert!(classify_linux_dir_sync_errno(Some(22), 22, 95));
+        assert!(classify_linux_dir_sync_errno(Some(95), 22, 95));
+        assert!(classify_linux_dir_sync_errno(Some(122), 22, 122));
+        assert!(classify_linux_dir_sync_errno(Some(45), 22, 45));
+        assert!(!classify_linux_dir_sync_errno(Some(38), 22, 95));
+        assert!(!classify_linux_dir_sync_errno(Some(89), 22, 122));
+        assert!(!classify_linux_dir_sync_errno(Some(90), 22, 45));
+        assert!(!classify_linux_dir_sync_errno(Some(5), 22, 95));
+        assert!(!classify_linux_dir_sync_errno(Some(28), 22, 95));
+        assert!(!classify_linux_dir_sync_errno(Some(122), 22, 95));
+        assert!(!classify_linux_dir_sync_errno(Some(9999), 22, 95));
+        assert!(!classify_linux_dir_sync_errno(None, 22, 95));
+
+        let temp = tempfile::tempdir().unwrap();
+        let dummy_file = temp.path().join("handle_standin.bin");
+        std::fs::write(&dummy_file, b"file").unwrap();
+
+        // Confirmed dir + unsupported sync errors -> Ok(())
+        for unsupported_errno in [22, 95] {
+            let mut sync_calls = 0usize;
+            let res = sync_dir_pipeline(
+                temp.path(),
+                |_| File::open(&dummy_file),
+                |_| Ok(true),
+                |_| {
+                    sync_calls += 1;
+                    Err(std::io::Error::from_raw_os_error(unsupported_errno))
+                },
+                |err| classify_linux_dir_sync_errno(err.raw_os_error(), 22, 95),
+            );
+            assert_eq!(sync_calls, 1);
+            assert!(res.is_ok(), "errno {unsupported_errno} must succeed");
+        }
+
+        // Confirmed dir + EIO (5), ENOSPC (28), EDQUOT (122), ENOSYS (38), unknown -> Err
+        for failing_err in [
+            std::io::Error::from_raw_os_error(5),
+            std::io::Error::from_raw_os_error(28),
+            std::io::Error::from_raw_os_error(122),
+            std::io::Error::from_raw_os_error(38),
+            std::io::Error::other("unknown dir sync failure"),
+        ] {
+            let expected_msg = failing_err.to_string();
+            let mut sync_calls = 0usize;
+            let err = sync_dir_pipeline(
+                temp.path(),
+                |_| File::open(&dummy_file),
+                |_| Ok(true),
+                |_| {
+                    sync_calls += 1;
+                    Err(failing_err)
+                },
+                |err| classify_linux_dir_sync_errno(err.raw_os_error(), 22, 95),
+            )
+            .expect_err("real or unknown sync failure must propagate");
+            assert_eq!(sync_calls, 1);
+            assert_eq!(err.to_string(), expected_msg);
+        }
+
+        // Open failure with PermissionDenied or fallback-eligible errno (22) must bypass fallback and never sync.
+        for open_err in [
+            std::io::Error::new(ErrorKind::PermissionDenied, "open denied"),
+            std::io::Error::from_raw_os_error(22),
+        ] {
+            let expected_msg = open_err.to_string();
+            let mut confirm_calls = 0usize;
+            let mut sync_calls = 0usize;
+            let mut classifier_calls = 0usize;
+            let err = sync_dir_pipeline(
+                temp.path(),
+                |_| Err(open_err),
+                |_| {
+                    confirm_calls += 1;
+                    Ok(true)
+                },
+                |_| {
+                    sync_calls += 1;
+                    Ok(())
+                },
+                |_| {
+                    classifier_calls += 1;
+                    true
+                },
+            )
+            .expect_err("open error must never take unsupported fallback");
+            assert_eq!(err.to_string(), expected_msg);
+            assert_eq!(confirm_calls, 0);
+            assert_eq!(sync_calls, 0);
+            assert_eq!(classifier_calls, 0);
+        }
+
+        // Metadata failure must bypass fallback and never sync.
+        let mut sync_calls = 0usize;
+        let mut classifier_calls = 0usize;
+        let meta_err = sync_dir_pipeline(
+            temp.path(),
+            |_| File::open(&dummy_file),
+            |_| Err(std::io::Error::from_raw_os_error(22)),
+            |_| {
+                sync_calls += 1;
+                Ok(())
+            },
+            |_| {
+                classifier_calls += 1;
+                true
+            },
+        )
+        .expect_err("metadata error must propagate");
+        assert_eq!(meta_err.raw_os_error(), Some(22));
+        assert_eq!(sync_calls, 0);
+        assert_eq!(classifier_calls, 0);
+
+        // Real regular file rejected by directory confirmation with NotADirectory and never synced.
+        let mut reg_sync_calls = 0usize;
+        let mut reg_classifier_calls = 0usize;
+        let not_dir_err = sync_dir_pipeline(
+            &dummy_file,
+            |p| File::open(p),
+            |file| Ok(file.metadata()?.is_dir()),
+            |_| {
+                reg_sync_calls += 1;
+                Ok(())
+            },
+            |_| {
+                reg_classifier_calls += 1;
+                true
+            },
+        )
+        .expect_err("regular file must fail directory confirmation");
+        assert_eq!(not_dir_err.kind(), ErrorKind::NotADirectory);
+        assert_eq!(reg_sync_calls, 0);
+        assert_eq!(reg_classifier_calls, 0);
+    }
+
+    #[test]
+    fn test_wrapper_dir_sync_open_failure_with_einval_returns_merge_durability_unconfirmed() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let bundle_parent = temp.path().join("bundle_parent");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bundle_parent).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let source_bytes = b"open parent einval bypasses fallback";
+        let src_path = staging.join("sample.bin");
+        std::fs::write(&src_path, source_bytes).unwrap();
+        let summary = split_file(&src_path, &bundle_parent, 1024 * 1024, None, |_| {}).unwrap();
+
+        let dest_path = dest_dir.join("restored.bin");
+        let mut confirm_calls = 0usize;
+        let mut sync_handle_calls = 0usize;
+
+        let res = merge_bundle_inner(
+            &summary.bundle_path,
+            Some(&dest_path),
+            false,
+            None,
+            |manifest, dest| ensure_not_bundle_member(&summary.bundle_path, manifest, dest),
+            |p| std::fs::canonicalize(p),
+            MergeSyncHooks {
+                sync_tmp: File::sync_all,
+                sync_dir: |parent: &Path| {
+                    sync_dir_pipeline(
+                        parent,
+                        |_| Err(std::io::Error::from_raw_os_error(22)),
+                        |_| {
+                            confirm_calls += 1;
+                            Ok(true)
+                        },
+                        |_| {
+                            sync_handle_calls += 1;
+                            Ok(())
+                        },
+                        |err| classify_linux_dir_sync_errno(err.raw_os_error(), 22, 95),
+                    )
+                },
+            },
+            |_| {},
+        );
+
+        assert_eq!(confirm_calls, 0);
+        assert_eq!(
+            sync_handle_calls, 0,
+            "sync_handle must never run when open_parent fails"
+        );
+        match res {
+            Err(ChunkerError::MergeDurabilityUnconfirmed {
+                ref destination,
+                ref source,
+            }) => {
+                assert_eq!(destination, &dest_path);
+                assert_eq!(source.raw_os_error(), Some(22));
+            }
+            other => panic!("expected MergeDurabilityUnconfirmed, got {other:?}"),
+        }
+        assert_eq!(read_bounded(&dest_path, 4096).unwrap(), source_bytes);
+        assert!(!make_tmp_path(&dest_path).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_dir_sync_real_and_errno_mapping() {
+        // Verified Linux kernel UAPI errno numbers:
+        // EINVAL=22 (`asm-generic/errno-base.h`), EOPNOTSUPP (`95` on asm-generic targets,
+        // `122` on mips, `45` on sparc), ENOSYS (`38` on asm-generic, `89` on mips, `90` on sparc),
+        // EIO=5, ENOSPC=28, EDQUOT (`122` on asm-generic, `1133` on mips, `69` on sparc).
+        assert!(is_linux_dir_sync_unsupported(
+            &std::io::Error::from_raw_os_error(LINUX_EINVAL)
+        ));
+        assert!(is_linux_dir_sync_unsupported(
+            &std::io::Error::from_raw_os_error(LINUX_EOPNOTSUPP)
+        ));
+        assert!(!is_linux_dir_sync_unsupported(
+            &std::io::Error::from_raw_os_error(LINUX_ENOSYS)
+        ));
+        assert!(!is_linux_dir_sync_unsupported(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        assert!(!is_linux_dir_sync_unsupported(
+            &std::io::Error::from_raw_os_error(28)
+        ));
+        assert!(!is_linux_dir_sync_unsupported(&std::io::Error::other(
+            "non-errno"
+        )));
+
+        let temp = tempfile::tempdir().unwrap();
+        let regular_file = temp.path().join("regular.bin");
+        std::fs::write(&regular_file, b"not a directory").unwrap();
+
+        sync_output_parent_dir(temp.path())
+            .expect("real Linux directory sync on tempdir must succeed");
+
+        let file_err = sync_output_parent_dir(&regular_file)
+            .expect_err("real Linux directory sync on regular file must fail");
+        assert_eq!(file_err.kind(), ErrorKind::NotADirectory);
+
+        // Substituted sync on real opened and confirmed Linux directory handle.
+        for code in [LINUX_EINVAL, LINUX_EOPNOTSUPP] {
+            sync_linux_parent_dir_with(temp.path(), |_| {
+                Err(std::io::Error::from_raw_os_error(code))
+            })
+            .unwrap_or_else(|e| panic!("expected errno {code} fallback success, got {e}"));
+        }
+        for code in [LINUX_ENOSYS, 5, 28, LINUX_EDQUOT] {
+            let err = sync_linux_parent_dir_with(temp.path(), |_| {
+                Err(std::io::Error::from_raw_os_error(code))
+            })
+            .expect_err("ENOSYS/EIO/ENOSPC/EDQUOT must propagate");
+            assert_eq!(err.raw_os_error(), Some(code));
+        }
     }
 }

@@ -674,3 +674,46 @@ fn test_cli_merge_ordinary_relative_omitted_output_control() {
     assert_eq!(read_file_bytes(&expected_dest), orig_data);
     assert_eq!(snapshot_cli_dir_entries(&bundle), pre_bundle);
 }
+
+#[test]
+fn test_cli_merge_bare_relative_output_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("staging");
+    let bundle_parent = temp.path().join("bundle_parent");
+    let work_dir = temp.path().join("work_dir");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&bundle_parent).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let orig_data = b"cli merge bare relative out.bin payload";
+    let src_path = staging.join("bare_rel.bin");
+    std::fs::write(&src_path, orig_data).unwrap();
+
+    let split_res = chunker_bin()
+        .args([
+            "split",
+            src_path.to_str().unwrap(),
+            "--output",
+            bundle_parent.to_str().unwrap(),
+            "--chunk-size",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(split_res.status.code(), Some(0));
+
+    let bundle = bundle_parent.join("bare_rel.bin.chunks");
+    let merge_res = chunker_bin()
+        .current_dir(&work_dir)
+        .args(["merge", bundle.to_str().unwrap(), "--output", "out.bin"])
+        .output()
+        .unwrap();
+
+    assert_eq!(merge_res.status.code(), Some(0));
+    assert!(merge_res.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&merge_res.stdout),
+        "Merged file: out.bin\n"
+    );
+    assert_eq!(read_file_bytes(&work_dir.join("out.bin")), orig_data);
+}
