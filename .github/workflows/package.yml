@@ -26,24 +26,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
+      - name: Set up Python for version validation
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
       - name: Record checkout commit and configured version
         id: meta
         shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.os }}
         run: |
           set -euo pipefail
           full_sha="$(git rev-parse HEAD)"
           short_sha="$(git rev-parse --short=7 HEAD)"
-          cargo_ver="$(sed -nE 's/^version = "([^"]+)"/\1/p' gui/src-tauri/Cargo.toml | head -n 1 | tr -d '\r')"
-          tauri_ver="$(sed -nE 's/^[[:space:]]*"version":[[:space:]]*"([^"]+)".*/\1/p' gui/src-tauri/tauri.conf.json | head -n 1 | tr -d '\r')"
-
-          if [[ "$cargo_ver" != "0.2.0" ]]; then
-            echo "Expected gui/src-tauri/Cargo.toml version 0.2.0, got: '$cargo_ver'" >&2
-            exit 1
-          fi
-          if [[ "$tauri_ver" != "0.2.0" ]]; then
-            echo "Expected gui/src-tauri/tauri.conf.json version 0.2.0, got: '$tauri_ver'" >&2
-            exit 1
-          fi
+          python --version
+          app_version="$(python scripts/desktop-version.py)"
 
           case "${RUNNER_OS}" in
             Windows) platform="windows" ;;
@@ -56,13 +54,13 @@ jobs:
           esac
 
           printf 'Commit SHA: %s (%s)\n' "$full_sha" "$short_sha"
-          printf 'Configured version: %s\n' "$tauri_ver"
-          printf 'Runner label: %s (%s)\n' "${{ matrix.os }}" "$platform"
+          printf 'Configured version: %s\n' "$app_version"
+          printf 'Runner label: %s (%s)\n' "$RUNNER_LABEL" "$platform"
 
           {
             echo "full_sha=$full_sha"
             echo "short_sha=$short_sha"
-            echo "app_version=$tauri_ver"
+            echo "app_version=$app_version"
             echo "platform=$platform"
           } >> "$GITHUB_OUTPUT"
 
